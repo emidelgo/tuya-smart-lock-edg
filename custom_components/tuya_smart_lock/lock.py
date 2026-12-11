@@ -18,14 +18,17 @@ from .const import CONF_DEVICE_ID, CONF_DEVICE_NAME, DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_AUTO_LOCK_DELAY = 3
-SCAN_INTERVAL = timedelta(seconds=60)
+SCAN_INTERVAL = timedelta(seconds=30)
 # Reject overlapping commands in the entity rather than queueing them in HA.
 PARALLEL_UPDATES = 0
 # Seconds before retrying a state read that failed or returned nothing usable.
 STATE_RETRY_DELAY = 15
-# Follow-up reads allowed after one command, for failed reads and for
-# auto-lock devices that still report "unlocked" (late Bluetooth delivery).
+# Follow-up reads for startup and uncertain commands (read-only).
 MAX_FOLLOW_UP_READS = 3
+# Nominal seconds after command acceptance, not a physical state prediction.
+FAST_READ_OFFSETS = (1, 3, 7)
+LOCK_READ_OFFSETS = (*FAST_READ_OFFSETS, 15)
+AUTO_LOCK_READ_OFFSETS = (1, 4, 10)
 
 
 async def async_setup_entry(
@@ -75,6 +78,10 @@ class TuyaSmartLock(LockEntity):
         self._device_name = device_name
         self._cancel_verify = None
         self._follow_up_reads = 0
+        self._command_verification = False
+        self._verification_plan: list[int] = []
+        self._verification_offset = 0
+        self._confirm_after = 0
         self._command_active = False
         self._generation = 0
         self._removed = False
@@ -151,6 +158,9 @@ class TuyaSmartLock(LockEntity):
         self._generation += 1
         self._cancel_pending_verification()
         self._follow_up_reads = 0
+        self._command_verification = False
+        self._verification_plan.clear()
+        self._verification_offset = 0
         self._attr_is_locked = None
         self._attr_is_locking = not unlock
         self._attr_is_unlocking = unlock
@@ -161,7 +171,17 @@ class TuyaSmartLock(LockEntity):
             if await command(self._device_id) is not True:
                 raise HomeAssistantError("Tuya did not confirm acceptance of the lock command")
             self._attr_available = True
-            delay = self._auto_lock_time + 1 if unlock else 5
+            self._command_verification = True
+            if unlock:
+                # Always verify after the auto-lock window as well as early.
+                # The timing hint is not evidence that the bolt moved.
+                self._confirm_after = self._auto_lock_time + 1
+                self._verification_plan = sorted(set(FAST_READ_OFFSETS) | {
+                    self._auto_lock_time + offset for offset in AUTO_LOCK_READ_OFFSETS
+                })
+            else:
+                self._confirm_after = 1
+                self._verification_plan = list(LOCK_READ_OFFSETS)
         except (ConnectionError, aiohttp.ClientError, asyncio.TimeoutError):
             self._attr_available = False
             raise
@@ -170,8 +190,24 @@ class TuyaSmartLock(LockEntity):
             self._attr_is_locking = False
             self._attr_is_unlocking = False
             if not self._removed:
-                self._schedule_verification(delay)
+                if self._command_verification:
+                    self._schedule_next_command_read()
+                else:
+                    self._schedule_verification(delay)
                 self.async_write_ha_state()
+
+    def _schedule_next_command_read(self) -> None:
+        """Schedule one bounded read; delays are relative to the preceding read.
+
+        Slow requests can shift this schedule later, never earlier than the
+        nominal auto-lock window. No lock/unlock command is sent here.
+        """
+        if not self._verification_plan:
+            return
+        offset = self._verification_plan.pop(0)
+        delay = offset - self._verification_offset
+        self._verification_offset = offset
+        self._schedule_verification(delay)
 
     def _schedule_verification(self, delay: int) -> None:
         """Replace pending verification; callbacks cannot outlive a generation."""
@@ -209,7 +245,19 @@ class TuyaSmartLock(LockEntity):
         if self._removed or self._command_active or generation != self._generation:
             return
 
-        if reading is None:
+        if self._command_verification:
+            # Even a reported locked state before the expected auto-lock
+            # window cannot end the early checks. After the window, a valid
+            # locked report ends the burst; otherwise exhaust its fixed budget.
+            if (
+                self._verification_offset >= self._confirm_after
+                and reading is not None
+                and reading.reported
+                and reading.unlocked is False
+            ):
+                self._verification_plan.clear()
+            self._schedule_next_command_read()
+        elif reading is None:
             if self._follow_up_reads < MAX_FOLLOW_UP_READS:
                 self._follow_up_reads += 1
                 self._schedule_verification(STATE_RETRY_DELAY)

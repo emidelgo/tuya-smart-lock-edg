@@ -1,35 +1,34 @@
-# EDG 1.1.0 — installazione, collaudo e rollback
+# EDG 1.1.1 — installazione, collaudo e rollback
 
 **Release candidate: non usare come unico sistema di sicurezza o sulla porta principale prima del collaudo.** I test offline simulano Home Assistant e il cloud; non dimostrano il comportamento del dispositivo fisico.
 
 ## 1. Pubblicazione su GitHub
 
-Partire dal fork emidelgo/tuya-smart-lock-edg. Scaricare e conservare un backup del repository e della versione HA in uso. Usare un ramo dedicato (es. `edg-1.1.0-rc`). La patch cumulativa si applica al repository originale fornito (versione 1.0.3), non sopra 1.0.6. Se hai già applicato modifiche, usa lo ZIP e confronta i file prima di sostituirli. Elimina i due vecchi workflow `.github/workflows/hassfest.yaml` e `.github/workflows/validate.yaml`: nello ZIP aggiornato esistono solo come esempi non eseguibili sotto `docs/`. Non eliminare la cartella `.git` o file personali.
+Partire dal fork emidelgo/tuya-smart-lock-edg con la 1.1.0 già integrata in `main`. Conservare un backup del repository e della versione HA in uso. Questa patch è **incrementale dalla 1.1.0**, non dalla 1.0.3. Verificare che il working tree sia pulito e che il manifest riporti 1.1.0 prima di applicarla. Se il controllo fallisce, non forzare la patch.
 
 ```sh
-git clone https://github.com/emidelgo/tuya-smart-lock-edg.git
-cd tuya-smart-lock-edg
-git switch -c edg-1.1.0-rc
-git apply --check /percorso/tuya-smart-lock-edg-1.1.0-cumulative.patch
-git apply /percorso/tuya-smart-lock-edg-1.1.0-cumulative.patch
-python -m unittest discover -s tests -v
+git switch main
+git pull --ff-only origin main
 git status --short
+git switch -c edg-1.1.1-rc
+git apply --check /percorso/tuya-smart-lock-edg-1.1.1-incremental.patch
+git apply /percorso/tuya-smart-lock-edg-1.1.1-incremental.patch
+python -m unittest discover -s tests -v
 git diff
-git add -A
-git diff --cached --stat
+git add -u
 git diff --cached
-git commit -m "EDG 1.1.0 release candidate"
-git push -u origin edg-1.1.0-rc
+git commit -m "EDG 1.1.1 - Auto-lock aware state refresh"
+git push -u origin edg-1.1.1-rc
 ```
 
-Verifica che nessuna credenziale, log reale o file di configurazione sia nell'indice Git prima del commit. Apri una pull request e controlla i test GitHub Actions su Python 3.13 e 3.14 (se Actions è attivo sul fork). I validatori HACS/hassfest sono sospesi: vedi [revisione](VALIDATOR-REVIEW.md). Dopo revisione e merge, puoi creare una prerelease GitHub con tag `v1.1.0-rc.1` sul commit esatto (manifest 1.1.0), non una release stabile. Non pubblicare una release stabile prima dei criteri della sezione 4.
+Verifica che nessuna credenziale, log reale o file di configurazione sia nell'indice Git prima del commit. Apri una pull request verso il tuo fork, controlla i test GitHub Actions su Python 3.13 e 3.14 (se Actions è attivo), poi crea una prerelease GitHub con tag `v1.1.1` sul commit esatto dopo revisione e merge. I validatori HACS/hassfest sono sospesi: vedi [revisione](VALIDATOR-REVIEW.md). Non pubblicare una release stabile prima dei criteri della sezione 4.
 
 ## 2. Installazione HACS su ambiente di prova
 
 - Conserva un backup cifrato di HA e della cartella `custom_components/tuya_smart_lock` precedente. Annota entità, automazioni e integrazioni coinvolte senza copiare segreti in GitHub.
 - Disattiva le automazioni di apertura/chiusura e l'esposizione ad assistenti vocali. Mantieni sempre accesso fisico alternativo. Usa una serratura di prova o una porta aperta e una persona presente; non lasciare nessuno chiuso fuori.
 - Il progetto originale e EDG condividono il dominio `tuya_smart_lock`: non installarli insieme. Se migri, rimuovi la gestione del repository originale da HACS e sostituisci solo il componente dopo il backup; evita di cancellare l'integrazione/config entry se vuoi conservare le impostazioni. Se HACS richiede rimozione del componente, verifica prima le conseguenze nella tua versione.
-- HACS > menu a tre puntini > Custom repositories > `https://github.com/emidelgo/tuya-smart-lock-edg` > Integration > Add. Seleziona esplicitamente la prerelease pubblicata o, se non disponibile, installa manualmente il solo `custom_components/tuya_smart_lock` dallo ZIP verificato su ambiente di prova. Riavvia HA. Verifica la versione 1.1.0 in HACS o nel manifest effettivamente installato.
+- HACS > menu a tre puntini > Custom repositories > `https://github.com/emidelgo/tuya-smart-lock-edg` > Integration > Add. Seleziona esplicitamente la prerelease pubblicata o, se non disponibile, installa manualmente il solo `custom_components/tuya_smart_lock` dallo ZIP verificato su ambiente di prova. Riavvia HA. Verifica la versione 1.1.1 in HACS o nel manifest effettivamente installato.
 - Per configurazioni nuove: Impostazioni > Dispositivi e servizi > Aggiungi integrazione > Tuya Smart Lock. Usa un progetto Tuya dedicato e i permessi minimi. Non condividere Access ID, Access Secret, token, ticket o identificativi reali.
 
 Riferimenti: https://hacs.dev/docs/faq/custom_repositories/ e https://www.hacs.dev/docs/use/repositories/type/integration/.
@@ -42,12 +41,14 @@ Riferimenti: https://hacs.dev/docs/faq/custom_repositories/ e https://www.hacs.d
 | Connessione cloud assente | Stato unknown/unavailable; recupero dopo ritorno rete; nessuna ripetizione automatica di un comando incerto | Da provare |
 | Apertura volontaria, una volta, in presenza | Un comando richiesto; verifica fisica separata; nessun successo presunto | Da provare |
 | Chiusura, se il modello la supporta | Movimento verificato fisicamente; nessuno stato locked presunto | Da provare |
-| Auto-lock | Verifica fisica e confronto con HA; nessun locked inferito dalla sola impostazione | Da provare |
+| Auto-lock | Verifica fisica e confronto con HA: cronometra sblocco e blocco automatico, controlla che entrambi siano riportati quando il cloud li rende disponibili; nessun comando di chiusura aggiuntivo né stato locked inferito | Da provare |
 | Azioni esterne tramite app/chiave | Confrontare rapporti cloud e posizione effettiva; non usare un rapporto vecchio come prova | Da provare |
 | Dati vecchi/assenti | Unknown dopo scadenza del dato e successivo polling, non locked presunto | Da provare |
 | Rimozione/reload integrazione | Nessuna apertura; nessun callback residuo che invia comandi | Da provare |
-| Quota Tuya | Controllare consumo reale per almeno 24 ore; polling nominale ogni minuto, >=1440 letture al giorno per entità in condizioni normali | Da provare |
+| Quota Tuya | Controllare consumo reale per almeno 24 ore; polling nominale ogni 30 secondi, circa 2880 o più richieste al giorno per entità in condizioni normali | Da provare |
 | Credenziali e log | Nessun secret, token, ticket nei log condivisi; backup protetto | Da provare |
+
+Dopo un comando accettato, la prima lettura viene programmata dopo 1 secondo; le successive sono limitate e comprendono una verifica dopo la finestra auto-lock. Con un auto-lock di 3 secondi, gli offset nominali sono 1, 3, 4, 7 e 13 secondi, con arresto anticipato su un rapporto valido di blocco a partire da 4 secondi. I tempi delle richieste si aggiungono agli offset. Se Tuya non riporta uno sblocco breve, HA non può ricostruirlo. Il controllo dei timestamp resta rigoroso e l’auto-lock resta gestito esclusivamente dalla serratura.
 
 Non simulare guasti durante un movimento fisico se potrebbe intrappolare persone. I test su comandi concorrenti, timeout e risposte malformate si fanno con mock o su banco controllato, non mediante apertura ripetuta di una porta in uso. Non riattivare automazioni che interpretano `unknown` o `unavailable` come porta chiusa.
 

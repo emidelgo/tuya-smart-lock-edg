@@ -1,7 +1,7 @@
 # Tuya Smart Lock
 
 [![HACS](https://img.shields.io/badge/HACS-Custom-orange?style=flat-square)](https://hacs.xyz/)
-[![GitHub Release](https://img.shields.io/github/v/release/nicolasglg/tuya-smart-lock?style=flat-square)](https://github.com/nicolasglg/tuya-smart-lock/releases)
+[![GitHub Release](https://img.shields.io/github/v/release/emidelgo/tuya-smart-lock-edg?style=flat-square)](https://github.com/emidelgo/tuya-smart-lock-edg/releases)
 [![License](https://img.shields.io/github/license/nicolasglg/tuya-smart-lock?style=flat-square)](LICENSE)
 [![Buy Me A Beer](https://img.shields.io/badge/Buy%20Me%20A%20Beer-support-yellow?style=flat-square&logo=buy-me-a-coffee)](https://buymeacoffee.com/nicolasglg)
 
@@ -67,13 +67,19 @@ Both services are free for personal use. They may require periodic renewal (ever
 1. Go back to [iot.tuya.com](https://iot.tuya.com) > **Cloud** > your project > **Overview**
 2. Copy your **Access ID** and **Access Secret** — you'll need them during setup
 
+## EDG fork
+
+Based on [the original Tuya Smart Lock project](https://github.com/nicolasglg/tuya-smart-lock) by nicolasglg (MIT license). See [CHANGELOG-EDG.md](CHANGELOG-EDG.md) for the security changes and limitations. Do not install both repositories at once: they share the same integration domain.
+
 ## Installation
+
+**EDG 1.1.0 is a release candidate, not a production-ready release.** Read the [Italian installation and commissioning guide](docs/INSTALLAZIONE-E-COLLAUDO.md) before publishing or installing it.
 
 ### HACS (recommended)
 
 1. Open HACS in Home Assistant
 2. Click the 3 dots menu > **Custom repositories**
-3. Add `nicolasglg/tuya-smart-lock` as **Integration**
+3. Add `emidelgo/tuya-smart-lock-edg` as **Integration**
 4. Search for and install **Tuya Smart Lock**
 5. Restart Home Assistant
 6. Go to **Settings** > **Integrations** > **Add Integration** > search for **Tuya Smart Lock**
@@ -103,7 +109,7 @@ If you have multiple locks, add the integration once per device.
 
 ## Supported devices
 
-**Tested:**
+**Reported tested by upstream (not independently validated for EDG 1.1.0):**
 - Tuya Access Control (category `mk`, model WIFI_A)
 
 **Should work with any Tuya lock/access control device that supports the Smart Lock Cloud API, including categories:**
@@ -116,17 +122,25 @@ If you have multiple locks, add the integration once per device.
 - `videolock` — Video lock
 - `photolock` — Photo lock
 
-If your lock device uses the Tuya ticket-based unlock flow, it should work. If it doesn't, please [open an issue](https://github.com/nicolasglg/tuya-smart-lock/issues) with your device model and category.
+If your lock device uses the Tuya ticket-based unlock flow, it should work. If it doesn't, please [open an issue](https://github.com/emidelgo/tuya-smart-lock-edg/issues) with your device model and category.
 
 ## Limitations
 
 - **Cloud-only**: Tuya locks do not support local control. Commands go through the Tuya Cloud API. If your internet is down, you can still use the physical keypad/badge/fingerprint on the device itself.
 - **API trial renewal**: IoT Core and Smart Lock Open Service are free but require renewal approximately every 6 months on iot.tuya.com.
-- **Optimistic state**: Command results are shown immediately. After a command, the integration reads the real cloud state once the device's auto-lock window has elapsed. There is no periodic polling or real-time push, so unlocks performed outside Home Assistant (card, code, fingerprint, app) are not detected.
-- **How the state is read**: the lock's own `lock_motor_state` is trusted when the device reported it after the last command sent from Home Assistant. Some Wi-Fi access-control locks never refresh that datapoint; for them, when `automatic_lock` is enabled, the lock is reported as locked once the auto-lock window has passed. If the cloud cannot be read after a few retries, the state becomes `unknown` instead of keeping a stale value.
-- **Bluetooth locks behind a gateway**: commands travel cloud → gateway → Bluetooth, and the lock may need to wake up first, so the door can open several seconds (sometimes 20 s or more) after Home Assistant shows it unlocked. The Tuya app can be faster because it talks to the lock directly over your phone's Bluetooth when you are nearby.
+- **Conservative state (EDG 1.1.0 candidate)**: A command is treated as accepted only when both `success` and `result` are Boolean true. Acceptance by the cloud is not confirmation of physical movement. Both lock and unlock invalidate the previous state. No inferred locked state from auto-lock.
+- **Timestamped reports**: `lock_motor_state` must be a Boolean in a timestamped shadow report no more than 300 seconds old and strictly newer than the last command attempt/acceptance recorded in this process. Out-of-order reports and conflicting reports at the same timestamp are also rejected during the current process lifetime. Otherwise the state is `unknown`; cloud read failures make it `unavailable`. A fresh cloud report is still not independent proof of physical bolt position. Devices that only report on changes may regularly show `unknown`, as may devices lacking shadow permissions. Keep the host clock synchronized.
+- **Polling**: Home Assistant is configured to read approximately every 60 seconds, with bounded extra read-only checks after commands. This is not real-time push and may consume 1,440 or more API requests per day per entity; check your API quota. Detection of external actions depends on device reports.
+- **Concurrent actions**: A second command arriving while the first is running is rejected by the same entity, not queued by this integration. Later commands, other integrations, and remote cloud clients are not blocked. Do not retry an uncertain command automatically.
+- **Bluetooth locks behind a gateway**: Commands may be delayed while the lock wakes. The cloud response alone does not establish that the door opened or closed.
 - **Doorbell / visitor-request locks**: some Wi-Fi video and photo locks (often `jtmspro` / `photolock`) only accept a remote unlock while a visitor request (doorbell press or live video) is active. Outside that window, the cloud ignores unlock commands. The integration cannot open that window.
 - **Remote locking**: many models only support remote unlocking. On those, the lock button has no effect and the lock re-locks itself through its own auto-lock.
+
+- **Setup validation**: Remote unlock must be explicitly confirmed by Tuya. If verification fails, setup stops or offers a retry; some models may therefore no longer be configurable. Discovery is capped at 100 pages and rejects repeating cursors. Device identifiers must be alphanumeric with optional underscores and hyphens.
+
+## Development and security
+
+Run offline tests with `python -m unittest discover -s tests -v` (no additional test packages required). The automatic CI uses pinned checkout and setup-python actions, read-only permissions and job timeouts. Dependabot proposes action updates for manual review. The HACS and hassfest workflow examples are deliberately outside `.github/workflows` until their upstream references and mutable container images can be reviewed and pinned. They are not active workflows. See [validator review](docs/VALIDATOR-REVIEW.md). See [SECURITY.md](SECURITY.md) and [CHANGELOG-EDG.md](CHANGELOG-EDG.md). Never commit credentials or raw device logs.
 
 ## Troubleshooting
 
@@ -135,7 +149,7 @@ If your lock device uses the Tuya ticket-based unlock flow, it should work. If i
 | `uri path invalid` on lock/unlock | Your IoT Core or Smart Lock Open Service subscription has expired. Renew it on [iot.tuya.com](https://iot.tuya.com). |
 | `permission deny` | Your Smart Life / Tuya app account is not linked to the IoT project. See Prerequisites step 2. |
 | No devices found during setup | Make sure your app account is linked, the API Region matches your project's data center, and your device is a supported lock category. Enable debug logging for `custom_components.tuya_smart_lock` and retry: the log lists how many devices the project sees and their categories. |
-| `not support this device` on unlock | The integration automatically retries with Tuya's password-free open-door endpoint. If both are refused, your lock model does not accept cloud remote unlocking. Please open an issue with the debug log, category and model. |
+| `not support this device` on unlock | The integration retries with Tuya's password-free open-door endpoint only for the exact legacy unsupported-device message. Never automatically retry uncertain commands. If both are refused, your lock model does not accept cloud remote unlocking. Please open an issue with the category and model and a minimal redacted log excerpt; never include credentials, tokens, tickets or device identifiers. |
 | Unlock command succeeds but door doesn't open | Enable Remote Unlock in the Tuya / Smart Life app settings for your device. |
 | `invalid_auth` during setup | Double-check your Access ID and Access Secret. Make sure you're using the credentials from the correct project. |
 

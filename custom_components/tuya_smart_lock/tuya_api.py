@@ -1,11 +1,14 @@
 """Tuya Cloud API client for Smart Lock operations."""
 
+import asyncio
 import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
+from urllib.parse import quote
 
 import aiohttp
 
@@ -25,16 +28,24 @@ _LOGGER = logging.getLogger(__name__)
 # Tuya error codes meaning the project cannot use an endpoint at all
 # (permission deny, uri path invalid). Other failures are treated as transient.
 _ENDPOINT_NOT_AUTHORIZED_CODES = {1106, 1108}
+_HTTP_TIMEOUT_SECONDS = 15
+MAX_STATE_AGE_SECONDS = 300
+_MAX_DISCOVERY_PAGES = 100
+
+
+def _valid_device_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
+
+
+def _device_path(template: str, device_id: str) -> str:
+    if not _valid_device_id(device_id):
+        raise ConnectionError("Invalid Tuya device identifier")
+    return template.format(device_id=device_id)
 
 
 @dataclass(frozen=True)
 class LockReading:
-    """Lock state read from the Tuya cloud.
-
-    ``unlocked`` is True/False, or None when unknown. ``reported`` is True when
-    the device itself reported ``lock_motor_state`` after the last command sent
-    by this integration, as opposed to a value inferred from ``automatic_lock``.
-    """
+    """Last recent, timestamped device report, not proof of physical position."""
 
     unlocked: bool | None
     reported: bool = False
@@ -46,29 +57,19 @@ def _reading_from_datapoints(
     times: dict | None = None,
     command_at: float | None = None,
 ) -> LockReading:
-    """Interpret Tuya datapoints as a lock state.
-
-    Many Wi-Fi access-control locks (category ``mk``) never refresh
-    ``lock_motor_state`` in the cloud after pairing: the datapoint stays
-    frozen at its first reported value. ``lock_motor_state`` is therefore
-    only trusted when the device reported it after our last command. Otherwise,
-    when the device has automatic locking enabled, the bolt is assumed locked
-    outside the auto-lock window; without auto-lock the last reported value is
-    used as before.
-    """
+    """Never infer bolt position from auto-lock or untimestamped status."""
     motor = values.get("lock_motor_state")
-    if not isinstance(motor, bool):
-        motor = None
     auto_lock = values.get("automatic_lock") is True
     motor_time = (times or {}).get("lock_motor_state")
-
-    if command_at is not None and motor is not None and motor_time is not None and motor_time >= command_at:
+    now = time.time()
+    if (
+        type(motor) is bool
+        and type(motor_time) in (int, float)
+        and now - MAX_STATE_AGE_SECONDS <= motor_time <= now
+        and (command_at is None or motor_time > command_at)
+    ):
         return LockReading(unlocked=motor, reported=True, auto_lock=auto_lock)
-
-    if auto_lock:
-        return LockReading(unlocked=False, auto_lock=True)
-
-    return LockReading(unlocked=motor)
+    return LockReading(unlocked=None, auto_lock=auto_lock)
 
 
 class TuyaCloudApi:
@@ -79,17 +80,27 @@ class TuyaCloudApi:
         self._access_secret = access_secret
         self._base_url = f"https://{API_REGIONS[region]}"
         self._token: str | None = None
+        self._token_lock = asyncio.Lock()
         self._token_expiry: float = 0
         self._uid: str | None = None
         # Tuya server time (seconds) of the last accepted lock/unlock command, per device.
         self._last_command_at: dict[str, float] = {}
         self._shadow_unsupported = False
+        self._last_attempt_at: dict[str, float] = {}
+        self._latest_motor_report: dict[str, tuple[float, bool | None]] = {}
 
     async def _ensure_token(self) -> None:
         """Get or refresh the access token."""
         if self._token and time.time() < self._token_expiry:
             return
 
+        async with self._token_lock:
+            if self._token and time.time() < self._token_expiry:
+                return
+            await self._refresh_token()
+
+    async def _refresh_token(self) -> None:
+        """Refresh once per client; caller holds the token lock."""
         url = f"{self._base_url}/v1.0/token?grant_type=1"
         t = str(int(time.time() * 1000))
 
@@ -111,20 +122,27 @@ class TuyaCloudApi:
             "sign": sign,
             "t": t,
             "sign_method": "HMAC-SHA256",
-            "secret": self._access_secret,
         }
 
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers) as resp:
-                data = await resp.json()
+        data = await self._send_http("GET", url, headers)
+        if data.get("success") is not True:
+            _LOGGER.error("Failed to get Tuya token")
+            raise ConnectionError("Tuya rejected token request")
 
-        if not data.get("success"):
-            _LOGGER.error("Failed to get Tuya token: %s", data.get("msg"))
-            raise ConnectionError(f"Tuya token error: {data.get('msg')}")
-
-        result = data["result"]
-        self._token = result["access_token"]
-        self._token_expiry = time.time() + result["expire_time"] - 60
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise ConnectionError("Invalid Tuya token response")
+        token = result.get("access_token")
+        expiry = result.get("expire_time")
+        if (
+            not isinstance(token, str) or not 1 <= len(token) <= 4096
+            or any(not 33 <= ord(char) <= 126 for char in token)
+            or type(expiry) not in (int, float)
+            or not 0 < expiry <= 2**53
+        ):
+            raise ConnectionError("Invalid Tuya token response")
+        self._token = token
+        self._token_expiry = time.time() + max(0, expiry - 60)
         self._uid = result.get("uid")
 
     def _sign_request(self, method: str, path: str, body: str = "") -> dict:
@@ -150,18 +168,43 @@ class TuyaCloudApi:
 
     async def _request(self, method: str, path: str, body: dict | None = None) -> dict:
         """Make a signed request to the Tuya API."""
+        if method not in ("GET", "POST"):
+            raise ValueError("Unsupported Tuya HTTP method")
         await self._ensure_token()
         url = f"{self._base_url}{path}"
         body_str = json.dumps(body) if body else ""
         headers = self._sign_request(method, path, body_str)
 
-        async with aiohttp.ClientSession() as session:
-            if method == "GET":
-                async with session.get(url, headers=headers) as resp:
-                    return await resp.json()
-            else:
-                async with session.post(url, headers=headers, data=body_str) as resp:
-                    return await resp.json()
+        return await self._send_http(method, url, headers, body_str)
+
+    @staticmethod
+    async def _send_http(method: str, url: str, headers: dict, body: str = "") -> dict:
+        """Use HTTPS defaults, bounded requests and no automatic redirects.
+
+        Transport errors must propagate: an interrupted command may have been
+        accepted by Tuya, so it must not trigger the alternate unlock endpoint.
+        """
+        if method not in ("GET", "POST"):
+            raise ValueError("Unsupported Tuya HTTP method")
+        try:
+            async with aiohttp.ClientSession(
+                timeout=aiohttp.ClientTimeout(total=_HTTP_TIMEOUT_SECONDS),
+                trust_env=False,
+            ) as session:
+                request = (
+                    session.get(url, headers=headers, allow_redirects=False)
+                    if method == "GET"
+                    else session.post(url, headers=headers, data=body, allow_redirects=False)
+                )
+                async with request as response:
+                    if not 200 <= response.status < 300:
+                        raise ConnectionError(f"Tuya HTTP error: {response.status}")
+                    data = await response.json()
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            raise ConnectionError("Tuya transport or JSON response error") from None
+        if not isinstance(data, dict) or type(data.get("success")) is not bool:
+            raise ConnectionError("Invalid Tuya response envelope")
+        return data
 
     async def async_test_credentials(self) -> bool:
         """Test if the credentials are valid."""
@@ -185,35 +228,49 @@ class TuyaCloudApi:
         all_devices = []
         last_row_key = None
 
-        while True:
+        seen_cursors = set()
+        for _ in range(_MAX_DISCOVERY_PAGES):
             path = "/v1.0/iot-01/associated-users/devices?"
             if last_row_key:
-                path += f"last_row_key={last_row_key}&"
+                path += f"last_row_key={quote(last_row_key, safe='')}&"
             path += "size=100"
 
             resp = await self._request("GET", path)
 
             if not resp.get("success"):
-                _LOGGER.error("Failed to list devices: %s", resp.get("msg"))
+                _LOGGER.error("Failed to list devices")
                 return []
 
             # Response structure: result.devices (list)
             result = resp.get("result", {})
-            if not isinstance(result, dict):
+            if isinstance(result, list):
                 all_devices.extend(result)
                 break
+            if not isinstance(result, dict):
+                raise ConnectionError("Invalid Tuya discovery response")
 
-            page = result.get("devices") or []
+            page = result.get("devices", [])
+            if not isinstance(page, list):
+                raise ConnectionError("Invalid Tuya discovery page")
             all_devices.extend(page)
             last_row_key = result.get("last_row_key")
 
             if not result.get("has_more") or not page or not last_row_key:
                 break
+            if not isinstance(last_row_key, str) or len(last_row_key) > 2048 or last_row_key in seen_cursors:
+                raise ConnectionError("Invalid or repeated Tuya discovery cursor")
+            seen_cursors.add(last_row_key)
+        else:
+            raise ConnectionError("Tuya discovery page limit exceeded")
 
         devices = []
+        seen_devices = set()
         for device in all_devices:
+            if not isinstance(device, dict) or not _valid_device_id(device.get("id")):
+                continue
             category = device.get("category", "")
-            if category in LOCK_CATEGORIES:
+            if isinstance(category, str) and category in LOCK_CATEGORIES and device["id"] not in seen_devices:
+                seen_devices.add(device["id"])
                 devices.append({
                     "id": device["id"],
                     "name": device.get("name", device["id"]),
@@ -232,48 +289,62 @@ class TuyaCloudApi:
 
     async def async_check_remote_unlock(self, device_id: str) -> bool:
         """Check if remote unlock without password is enabled."""
-        path = REMOTE_UNLOCKS_ENDPOINT.format(device_id=device_id)
+        path = _device_path(REMOTE_UNLOCKS_ENDPOINT, device_id)
         resp = await self._request("GET", path)
 
         if not resp.get("success"):
-            _LOGGER.warning("Could not check remote unlock status: %s", resp.get("msg"))
-            return True  # Assume enabled if we can't check
+            _LOGGER.warning("Could not check remote unlock status")
+            raise ConnectionError("Unable to verify Tuya remote unlock setting")
 
-        for unlock_type in resp.get("result", []):
-            if unlock_type.get("remote_unlock_type") == "remoteUnlockWithoutPwd":
-                return unlock_type.get("open", False)
+        result = resp.get("result")
+        if not isinstance(result, list):
+            raise ConnectionError("Invalid Tuya remote unlock response")
+        matches = [item.get("open") for item in result if isinstance(item, dict)
+                   and item.get("remote_unlock_type") == "remoteUnlockWithoutPwd"]
+        if matches:
+            if len(matches) != 1 or type(matches[0]) is not bool:
+                raise ConnectionError("Ambiguous Tuya remote unlock response")
+            return matches[0]
 
         return False
 
     async def async_get_auto_lock_time(self, device_id: str) -> int | None:
         """Get the auto-lock delay in seconds from device status."""
-        path = STATUS_ENDPOINT.format(device_id=device_id)
+        path = _device_path(STATUS_ENDPOINT, device_id)
         resp = await self._request("GET", path)
 
         if not resp.get("success"):
             return None
 
-        for dp in resp.get("result", []):
-            if dp["code"] == "auto_lock_time":
-                return dp["value"]
+        result = resp.get("result")
+        if not isinstance(result, list):
+            return None
+        for dp in result:
+            if isinstance(dp, dict) and dp.get("code") == "auto_lock_time":
+                value = dp.get("value")
+                return value if type(value) is int and value >= 0 else None
 
         return None
 
     async def _async_get_ticket(self, device_id: str) -> str | None:
         """Request a temporary password-free ticket for a lock command."""
-        path = TICKET_ENDPOINT.format(device_id=device_id)
+        path = _device_path(TICKET_ENDPOINT, device_id)
         ticket_resp = await self._request("POST", path)
 
         if not ticket_resp.get("success"):
-            _LOGGER.error("Failed to get ticket: %s", ticket_resp.get("msg"))
+            _LOGGER.error("Failed to get ticket")
             return None
 
-        return ticket_resp["result"]["ticket_id"]
+        result = ticket_resp.get("result")
+        ticket = result.get("ticket_id") if isinstance(result, dict) else None
+        if not isinstance(ticket, str) or not ticket.strip() or len(ticket) > 4096:
+            raise ConnectionError("Invalid Tuya ticket response")
+        return ticket
 
     def _record_command(self, device_id: str, resp: dict) -> None:
         """Remember when Tuya accepted a command, using the server clock when available."""
         server_ms = resp.get("t")
-        if isinstance(server_ms, (int, float)) and not isinstance(server_ms, bool):
+        if type(server_ms) in (int, float) and 0 < server_ms <= 2**53:
             self._last_command_at[device_id] = server_ms / 1000
         else:
             self._last_command_at[device_id] = time.time()
@@ -284,40 +355,43 @@ class TuyaCloudApi:
         if ticket_id is None:
             return False
 
-        path = DOOR_OPERATE_ENDPOINT.format(device_id=device_id)
+        path = _device_path(DOOR_OPERATE_ENDPOINT, device_id)
+        self._last_attempt_at[device_id] = time.time()
         unlock_resp = await self._request("POST", path, {"ticket_id": ticket_id, "open": True})
 
-        if unlock_resp.get("success"):
+        if unlock_resp.get("success") is True and unlock_resp.get("result") is True:
             self._record_command(device_id, unlock_resp)
-            _LOGGER.info("Door %s unlocked successfully", device_id)
+            _LOGGER.info("Tuya accepted unlock command")
             return True
+
+        if unlock_resp.get("success"):
+            return False  # Contradictory result: do not send another command.
+
+        # Only the specific legacy unsupported-device response permits fallback.
+        # Other failures may be ambiguous (e.g. a device or server timeout).
+        if unlock_resp.get("msg") != "not support this device":
+            _LOGGER.warning("Tuya unlock refused or uncertain; no alternate command sent")
+            return False
 
         # Some locks reject door-operate (e.g. "not support this device") but
         # accept Tuya's password-free open-door endpoint, which documents
         # support for Bluetooth and video locks. Retry once there with a fresh
-        # ticket. The first command was refused, so this cannot unlock twice.
-        _LOGGER.warning(
-            "door-operate refused to unlock %s (%s); retrying with password-free open-door",
-            device_id,
-            unlock_resp.get("msg"),
-        )
+        # ticket. The legacy message is not a guarantee of physical state.
+        _LOGGER.warning("door-operate refused unlock; retrying with password-free open-door")
         ticket_id = await self._async_get_ticket(device_id)
         if ticket_id is None:
             return False
 
-        path = PASSWORD_FREE_OPEN_DOOR_ENDPOINT.format(device_id=device_id)
+        path = _device_path(PASSWORD_FREE_OPEN_DOOR_ENDPOINT, device_id)
+        self._last_attempt_at[device_id] = time.time()
         open_resp = await self._request("POST", path, {"ticket_id": ticket_id})
 
-        if open_resp.get("success") and open_resp.get("result") is not False:
+        if open_resp.get("success") is True and open_resp.get("result") is True:
             self._record_command(device_id, open_resp)
-            _LOGGER.info("Door %s unlocked successfully with password-free open-door", device_id)
+            _LOGGER.info("Tuya accepted password-free open-door command")
             return True
 
-        _LOGGER.error(
-            "Failed to unlock: %s (door-operate: %s)",
-            open_resp.get("msg"),
-            unlock_resp.get("msg"),
-        )
+        _LOGGER.error("Failed to unlock using either endpoint")
         return False
 
     async def async_lock(self, device_id: str) -> bool:
@@ -326,15 +400,16 @@ class TuyaCloudApi:
         if ticket_id is None:
             return False
 
-        path = DOOR_OPERATE_ENDPOINT.format(device_id=device_id)
+        path = _device_path(DOOR_OPERATE_ENDPOINT, device_id)
+        self._last_attempt_at[device_id] = time.time()
         lock_resp = await self._request("POST", path, {"ticket_id": ticket_id, "open": False})
 
-        if not lock_resp.get("success"):
-            _LOGGER.error("Failed to lock: %s", lock_resp.get("msg"))
+        if lock_resp.get("success") is not True or lock_resp.get("result") is not True:
+            _LOGGER.error("Failed to lock")
             return False
 
         self._record_command(device_id, lock_resp)
-        _LOGGER.info("Door %s locked successfully", device_id)
+        _LOGGER.info("Tuya accepted lock command")
         return True
 
     async def async_get_lock_state(self, device_id: str) -> bool | None:
@@ -343,42 +418,42 @@ class TuyaCloudApi:
         return reading.unlocked if reading is not None else None
 
     async def async_read_lock_state(self, device_id: str) -> LockReading | None:
-        """Read the lock state, or None when the cloud could not be read.
-
-        After a command, timestamped shadow properties tell whether the device
-        reported ``lock_motor_state`` since then. Without a command (startup),
-        or when the project cannot read shadow properties, the plain device
-        status is used.
-        """
-        command_at = self._last_command_at.get(device_id)
-        if command_at is not None and not self._shadow_unsupported:
+        """Use timestamped shadow reports even at startup; status is not proof."""
+        command_at = max(
+            self._last_command_at.get(device_id, 0),
+            self._last_attempt_at.get(device_id, 0),
+        ) or None
+        if not self._shadow_unsupported:
             reading = await self._async_read_shadow_state(device_id, command_at)
             if reading is not None:
                 return reading
 
-        path = STATUS_ENDPOINT.format(device_id=device_id)
+        path = _device_path(STATUS_ENDPOINT, device_id)
         resp = await self._request("GET", path)
 
         if not resp.get("success"):
-            _LOGGER.error("Failed to get status: %s", resp.get("msg"))
+            _LOGGER.error("Failed to get status")
             return None
 
+        result = resp.get("result")
+        if not isinstance(result, list):
+            return None
         values = {
             dp.get("code"): dp.get("value")
-            for dp in resp.get("result", [])
-            if isinstance(dp, dict)
+            for dp in result
+            if isinstance(dp, dict) and isinstance(dp.get("code"), str)
         }
         return _reading_from_datapoints(values)
 
-    async def _async_read_shadow_state(self, device_id: str, command_at: float) -> LockReading | None:
+    async def _async_read_shadow_state(self, device_id: str, command_at: float | None) -> LockReading | None:
         """Read timestamped datapoints; None means fall back to the device status."""
-        path = SHADOW_PROPERTIES_ENDPOINT.format(device_id=device_id)
+        path = _device_path(SHADOW_PROPERTIES_ENDPOINT, device_id)
         resp = await self._request("GET", path)
 
         if not resp.get("success"):
-            if resp.get("code") in _ENDPOINT_NOT_AUTHORIZED_CODES:
+            if type(resp.get("code")) is int and resp["code"] in _ENDPOINT_NOT_AUTHORIZED_CODES:
                 self._shadow_unsupported = True
-            _LOGGER.debug("Shadow properties unavailable for %s: %s", device_id, resp.get("msg"))
+            _LOGGER.debug("Shadow properties unavailable")
             return None
 
         result = resp.get("result")
@@ -389,11 +464,27 @@ class TuyaCloudApi:
         values: dict = {}
         times: dict = {}
         for prop in properties:
-            if not isinstance(prop, dict) or not prop.get("code"):
+            if not isinstance(prop, dict) or not isinstance(prop.get("code"), str) or not prop["code"]:
                 continue
+            if prop["code"] in values:
+                # Conflicting or duplicated reports cannot establish position.
+                return LockReading(unlocked=None)
             values[prop["code"]] = prop.get("value")
             report_ms = prop.get("time")
-            if isinstance(report_ms, (int, float)) and not isinstance(report_ms, bool):
+            if type(report_ms) in (int, float) and 0 < report_ms <= 2**53:
                 times[prop["code"]] = report_ms / 1000
 
-        return _reading_from_datapoints(values, times, command_at)
+        reading = _reading_from_datapoints(values, times, command_at)
+        if not reading.reported:
+            return reading
+        report_time = times["lock_motor_state"]
+        previous = self._latest_motor_report.get(device_id)
+        if previous is not None:
+            if report_time < previous[0]:
+                return LockReading(unlocked=None, auto_lock=reading.auto_lock)
+            if report_time == previous[0] and reading.unlocked != previous[1]:
+                # Once contradictory, this timestamp cannot establish state.
+                self._latest_motor_report[device_id] = (report_time, None)
+                return LockReading(unlocked=None, auto_lock=reading.auto_lock)
+        self._latest_motor_report[device_id] = (report_time, reading.unlocked)
+        return reading

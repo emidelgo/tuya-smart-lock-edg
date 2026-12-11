@@ -5,6 +5,7 @@ import logging
 import voluptuous as vol
 
 from homeassistant import config_entries
+from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
 from .const import CONF_ACCESS_ID, CONF_ACCESS_SECRET, CONF_API_REGION, CONF_DEVICE_ID, CONF_DEVICE_NAME, DOMAIN
 from .tuya_api import TuyaCloudApi
@@ -55,7 +56,9 @@ class TuyaSmartLockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data_schema=vol.Schema(
                 {
                     vol.Required(CONF_ACCESS_ID): str,
-                    vol.Required(CONF_ACCESS_SECRET): str,
+                    vol.Required(CONF_ACCESS_SECRET): TextSelector(
+                        TextSelectorConfig(type=TextSelectorType.PASSWORD)
+                    ),
                     vol.Required(CONF_API_REGION, default="eu"): vol.In(REGIONS),
                 }
             ),
@@ -70,36 +73,38 @@ class TuyaSmartLockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             device_id = user_input[CONF_DEVICE_ID]
 
-            # Find device name from discovered list
-            device_name = device_id
-            for device in self._discovered_devices:
-                if device["id"] == device_id:
-                    device_name = device["name"]
-                    break
-
-            # Check remote unlock is enabled
-            remote_ok = await self._api.async_check_remote_unlock(device_id)
-            if not remote_ok:
-                errors["base"] = "remote_unlock_disabled"
+            # Accept only a device actually discovered for this project.
+            device = next((d for d in self._discovered_devices if d["id"] == device_id), None)
+            if device is None:
+                errors[CONF_DEVICE_ID] = "invalid_device"
             else:
-                # Set unique ID and check not already configured
-                await self.async_set_unique_id(device_id)
-                self._abort_if_unique_id_configured()
-
-                return self.async_create_entry(
-                    title=device_name,
-                    data={
-                        CONF_ACCESS_ID: self._credentials[CONF_ACCESS_ID],
-                        CONF_ACCESS_SECRET: self._credentials[CONF_ACCESS_SECRET],
-                        CONF_API_REGION: self._credentials[CONF_API_REGION],
-                        CONF_DEVICE_ID: device_id,
-                        CONF_DEVICE_NAME: device_name,
-                    },
-                )
+                try:
+                    remote_ok = await self._api.async_check_remote_unlock(device_id)
+                except ConnectionError:
+                    errors["base"] = "cannot_connect"
+                else:
+                    if not remote_ok:
+                        errors["base"] = "remote_unlock_disabled"
+                    else:
+                        await self.async_set_unique_id(device_id)
+                        self._abort_if_unique_id_configured()
+                        return self.async_create_entry(
+                            title=device["name"],
+                            data={
+                                CONF_ACCESS_ID: self._credentials[CONF_ACCESS_ID],
+                                CONF_ACCESS_SECRET: self._credentials[CONF_ACCESS_SECRET],
+                                CONF_API_REGION: self._credentials[CONF_API_REGION],
+                                CONF_DEVICE_ID: device_id,
+                                CONF_DEVICE_NAME: device["name"],
+                            },
+                        )
 
         # Discover devices
         if not self._discovered_devices:
-            self._discovered_devices = await self._api.async_discover_devices()
+            try:
+                self._discovered_devices = await self._api.async_discover_devices()
+            except ConnectionError:
+                return self.async_abort(reason="cannot_connect")
 
         if not self._discovered_devices:
             return self.async_abort(reason="no_devices_found")

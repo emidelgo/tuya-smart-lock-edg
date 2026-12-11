@@ -21,11 +21,13 @@
     "error": {
       "invalid_auth": "Invalid credentials. Check your Access ID and Access Secret on iot.tuya.com.",
       "cannot_connect": "Cannot connect to Tuya Cloud API. Check your network and region.",
-      "remote_unlock_disabled": "Remote unlock is not enabled on this device. Enable it in the Tuya or Smart Life app first."
+      "remote_unlock_disabled": "Remote unlock is not enabled on this device. Enable it in the Tuya or Smart Life app first.",
+      "invalid_device": "Select a discovered device."
     },
     "abort": {
       "already_configured": "This device is already configured.",
-      "no_devices_found": "No lock devices found. Make sure your Smart Life / Tuya app account is linked to your IoT project and your device is a supported lock category."
+      "no_devices_found": "No lock devices found. Make sure your Smart Life / Tuya app account is linked to your IoT project and your device is a supported lock category.",
+      "cannot_connect": "Cannot connect to Tuya Cloud API. Check your network and region and try again."
     }
   }
 }

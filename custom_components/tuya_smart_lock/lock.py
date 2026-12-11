@@ -2,12 +2,14 @@
 
 import asyncio
 import logging
+from datetime import timedelta
 
 import aiohttp
 
 from homeassistant.components.lock import LockEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
@@ -16,6 +18,9 @@ from .const import CONF_DEVICE_ID, CONF_DEVICE_NAME, DOMAIN
 _LOGGER = logging.getLogger(__name__)
 
 DEFAULT_AUTO_LOCK_DELAY = 3
+SCAN_INTERVAL = timedelta(seconds=60)
+# Reject overlapping commands in the entity rather than queueing them in HA.
+PARALLEL_UPDATES = 0
 # Seconds before retrying a state read that failed or returned nothing usable.
 STATE_RETRY_DELAY = 15
 # Follow-up reads allowed after one command, for failed reads and for
@@ -36,8 +41,13 @@ async def async_setup_entry(
     device_name = entry_data[CONF_DEVICE_NAME]
 
     # Read auto_lock_time from device
-    auto_lock_time = await api.async_get_auto_lock_time(device_id)
-    if auto_lock_time is None:
+    try:
+        auto_lock_time = await api.async_get_auto_lock_time(device_id)
+    except (ConnectionError, aiohttp.ClientError, asyncio.TimeoutError):
+        # An optional timing hint must not prevent the entity from loading.
+        _LOGGER.warning("Could not read auto-lock delay; using default verification timing")
+        auto_lock_time = None
+    if type(auto_lock_time) is not int or not 0 <= auto_lock_time <= 3600:
         auto_lock_time = DEFAULT_AUTO_LOCK_DELAY
 
     async_add_entities(
@@ -51,7 +61,7 @@ class TuyaSmartLock(LockEntity):
 
     _attr_has_entity_name = True
     _attr_name = None
-    _attr_should_poll = False
+    _attr_should_poll = True
 
     def __init__(self, api, device_id: str, device_name: str, auto_lock_time: int) -> None:
         self._api = api
@@ -65,6 +75,10 @@ class TuyaSmartLock(LockEntity):
         self._device_name = device_name
         self._cancel_verify = None
         self._follow_up_reads = 0
+        self._command_active = False
+        self._generation = 0
+        self._removed = False
+        self._read_lock = asyncio.Lock()
 
     @property
     def device_info(self):
@@ -78,23 +92,29 @@ class TuyaSmartLock(LockEntity):
     async def async_added_to_hass(self) -> None:
         """Retry the initial read later if it failed while Home Assistant started."""
         await super().async_added_to_hass()
-        if not self._attr_available:
+        if self._attr_is_locked is None:
             self._follow_up_reads = 0
             self._schedule_verification(STATE_RETRY_DELAY)
 
     async def async_update(self) -> None:
-        """Refresh the real lock state from Tuya without periodic polling."""
+        """Refresh the most recent reported cloud state (periodic or manual)."""
         await self._async_refresh()
 
     async def _async_refresh(self):
-        """Apply a cloud reading to the entity; return it, or None when unusable."""
-        reading = await self._async_get_real_state()
-        if reading is None or not isinstance(reading.unlocked, bool):
-            return None
-
-        self._attr_is_locked = not reading.unlocked
-        self._attr_available = True
-        return reading
+        """Serialize reads and discard results superseded by a command/removal."""
+        generation = self._generation
+        async with self._read_lock:
+            if self._removed or self._command_active or generation != self._generation:
+                return None
+            reading = await self._async_get_real_state()
+            if self._removed or self._command_active or generation != self._generation:
+                return None
+            self._attr_available = reading is not None
+            if reading is None or not reading.reported or type(reading.unlocked) is not bool:
+                self._attr_is_locked = None
+                return None
+            self._attr_is_locked = not reading.unlocked
+            return reading
 
     async def _async_get_real_state(self):
         """Read cloud state while converting expected transport failures to unknown."""
@@ -116,47 +136,53 @@ class TuyaSmartLock(LockEntity):
             return None
 
     async def async_lock(self, **kwargs) -> None:
-        """Lock the door."""
-        self._attr_is_locking = True
-        self.async_write_ha_state()
-
-        success = await self._api.async_lock(self._device_id)
-
-        self._attr_is_locking = False
-        if success:
-            # A successful cloud response only confirms command acceptance, not
-            # that the physical bolt moved. Keep the prior state unavailable
-            # until a targeted verification completes.
-            self._attr_available = False
-            self._follow_up_reads = 0
-            self._schedule_verification(5)
-        self.async_write_ha_state()
+        """Request locking without assuming that the bolt moved."""
+        await self._async_command(unlock=False)
 
     async def async_unlock(self, **kwargs) -> None:
-        """Unlock the door."""
-        self._attr_is_unlocking = True
-        self.async_write_ha_state()
+        """Request unlocking without assuming that the bolt moved."""
+        await self._async_command(unlock=True)
 
-        success = await self._api.async_unlock(self._device_id)
-
-        self._attr_is_unlocking = False
-        if success:
-            self._attr_is_locked = False
+    async def _async_command(self, *, unlock: bool) -> None:
+        """Reject simultaneous commands rather than queue a delayed opening."""
+        if self._removed or self._command_active:
+            raise HomeAssistantError("Another lock command is active or the entity was removed")
+        self._command_active = True
+        self._generation += 1
+        self._cancel_pending_verification()
+        self._follow_up_reads = 0
+        self._attr_is_locked = None
+        self._attr_is_locking = not unlock
+        self._attr_is_unlocking = unlock
+        delay = STATE_RETRY_DELAY
+        try:
+            self.async_write_ha_state()
+            command = self._api.async_unlock if unlock else self._api.async_lock
+            if await command(self._device_id) is not True:
+                raise HomeAssistantError("Tuya did not confirm acceptance of the lock command")
             self._attr_available = True
-        self.async_write_ha_state()
-
-        if success:
-            # Verify the actual state after the device's auto-lock window instead
-            # of assuming that the physical lock completed the operation.
-            self._follow_up_reads = 0
-            self._schedule_verification(self._auto_lock_time + 1)
+            delay = self._auto_lock_time + 1 if unlock else 5
+        except (ConnectionError, aiohttp.ClientError, asyncio.TimeoutError):
+            self._attr_available = False
+            raise
+        finally:
+            self._command_active = False
+            self._attr_is_locking = False
+            self._attr_is_unlocking = False
+            if not self._removed:
+                self._schedule_verification(delay)
+                self.async_write_ha_state()
 
     def _schedule_verification(self, delay: int) -> None:
-        """Replace any pending verification with one delayed cloud refresh."""
+        """Replace pending verification; callbacks cannot outlive a generation."""
         self._cancel_pending_verification()
-        self._cancel_verify = async_call_later(
-            self.hass, delay, self._async_verify_after_auto_lock
-        )
+        generation = self._generation
+
+        async def verify(now):
+            if not self._removed and generation == self._generation:
+                await self._async_verify_after_auto_lock(now)
+
+        self._cancel_verify = async_call_later(self.hass, delay, verify)
 
     def _cancel_pending_verification(self) -> None:
         """Cancel a pending post-command state verification."""
@@ -166,26 +192,27 @@ class TuyaSmartLock(LockEntity):
 
     async def async_will_remove_from_hass(self) -> None:
         """Cancel delayed work when Home Assistant removes the entity."""
+        self._removed = True
+        self._generation += 1
         self._cancel_pending_verification()
         await super().async_will_remove_from_hass()
 
     async def _async_verify_after_auto_lock(self, _now) -> None:
         """Refresh the lock state after a command, retrying a bounded number of times."""
+        if self._removed or self._command_active:
+            return
+        generation = self._generation
         self._cancel_verify = None
         was_available = self._attr_available
         previous_state = self._attr_is_locked
         reading = await self._async_refresh()
+        if self._removed or self._command_active or generation != self._generation:
+            return
 
         if reading is None:
             if self._follow_up_reads < MAX_FOLLOW_UP_READS:
                 self._follow_up_reads += 1
                 self._schedule_verification(STATE_RETRY_DELAY)
-            else:
-                # Never keep a stale optimistic state or leave the entity
-                # unavailable for good: without polling nothing else would
-                # correct it. Report an unknown state instead.
-                self._attr_available = True
-                self._attr_is_locked = None
         elif (
             reading.unlocked
             and reading.reported

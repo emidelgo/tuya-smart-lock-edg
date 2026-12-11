@@ -1,6 +1,8 @@
 """Regression tests for Tuya Smart Lock state verification."""
 
+import asyncio
 import importlib.util
+from unittest.mock import AsyncMock, patch
 import sys
 import types
 import unittest
@@ -24,6 +26,7 @@ def _install_home_assistant_stubs() -> None:
             "homeassistant.components.lock",
             "homeassistant.config_entries",
             "homeassistant.core",
+            "homeassistant.exceptions",
             "homeassistant.helpers",
             "homeassistant.helpers.entity_platform",
             "homeassistant.helpers.event",
@@ -52,6 +55,7 @@ def _install_home_assistant_stubs() -> None:
     setattr(modules["homeassistant.components.lock"], "LockEntity", LockEntity)
     setattr(modules["homeassistant.config_entries"], "ConfigEntry", object)
     setattr(modules["homeassistant.core"], "HomeAssistant", object)
+    setattr(modules["homeassistant.exceptions"], "HomeAssistantError", RuntimeError)
     setattr(modules["homeassistant.helpers.entity_platform"], "AddEntitiesCallback", object)
     setattr(modules["homeassistant.helpers.event"], "async_call_later", async_call_later)
     sys.modules.update(modules)
@@ -99,7 +103,7 @@ class FakeApi:
             raise self.state
         if self.state is None or isinstance(self.state, LockReading):
             return self.state
-        return LockReading(unlocked=self.state)
+        return LockReading(unlocked=self.state, reported=True)
 
 
 class FakeHass:
@@ -160,18 +164,18 @@ class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(entity._attr_is_locked)
         self.assertEqual(entity._api.state_calls, 1)
 
-    async def test_verification_preserves_state_when_cloud_read_fails(self):
+    async def test_verification_clears_state_when_cloud_read_fails(self):
         entity = self.make_lock(None)
         entity._attr_is_locked = False
         await entity._async_verify_after_auto_lock(None)
-        self.assertFalse(entity._attr_is_locked)
+        self.assertIsNone(entity._attr_is_locked)
         self.assertEqual(entity._api.state_calls, 1)
 
-    async def test_verification_preserves_state_when_cloud_read_raises(self):
+    async def test_verification_clears_state_when_cloud_read_raises(self):
         entity = self.make_lock(ConnectionError("offline"))
         entity._attr_is_locked = False
         await entity._async_verify_after_auto_lock(None)
-        self.assertFalse(entity._attr_is_locked)
+        self.assertIsNone(entity._attr_is_locked)
         self.assertEqual(entity._api.state_calls, 1)
 
     async def test_lock_success_waits_for_real_state_verification(self):
@@ -181,19 +185,32 @@ class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
 
         await entity.async_lock()
 
-        self.assertFalse(entity._attr_available)
-        self.assertFalse(entity._attr_is_locked)
+        self.assertTrue(entity._attr_available)
+        self.assertIsNone(entity._attr_is_locked)
         self.assertEqual(len(entity.hass.scheduled), 1)
         self.assertEqual(entity.hass.scheduled[0]["delay"], 5)
 
-    async def test_unlock_schedules_one_shot_verification_without_polling(self):
+    async def test_unlock_schedules_one_shot_verification_with_polling(self):
         entity = self.make_lock(False)
         await entity.async_unlock()
-        self.assertFalse(entity._attr_should_poll)
+        self.assertTrue(entity._attr_should_poll)
         self.assertEqual(len(entity.hass.scheduled), 1)
         scheduled = entity.hass.scheduled[0]
         self.assertEqual(scheduled["delay"], 4)
-        self.assertEqual(scheduled["callback"], entity._async_verify_after_auto_lock)
+        self.assertTrue(callable(scheduled["callback"]))
+
+    async def test_transport_failure_clears_command_flags_and_verifies(self):
+        for command, flag in (("lock", "locking"), ("unlock", "unlocking")):
+            with self.subTest(command=command):
+                entity = self.make_lock(False)
+                await entity.async_update()
+                setattr(entity._api, f"async_{command}", AsyncMock(side_effect=ConnectionError("offline")))
+                with self.assertRaises(ConnectionError):
+                    await getattr(entity, f"async_{command}")()
+                self.assertFalse(getattr(entity, f"_attr_is_{flag}"))
+                self.assertFalse(entity._attr_available)
+                self.assertIsNone(entity._attr_is_locked)
+                self.assertEqual(entity.hass.scheduled[-1]["delay"], lock_module.STATE_RETRY_DELAY)
 
     async def test_repeated_unlock_replaces_pending_verification(self):
         entity = self.make_lock(False)
@@ -215,29 +232,29 @@ class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_verification_retries_then_reports_unknown(self):
         entity = self.make_lock(None)
         await entity.async_unlock()
-        self.assertFalse(entity._attr_is_locked)
+        self.assertIsNone(entity._attr_is_locked)
 
         for attempt in range(lock_module.MAX_FOLLOW_UP_READS):
             await entity._async_verify_after_auto_lock(None)
-            self.assertFalse(entity._attr_is_locked)
+            self.assertIsNone(entity._attr_is_locked)
             self.assertEqual(entity.hass.scheduled[-1]["delay"], lock_module.STATE_RETRY_DELAY)
 
         scheduled_before = len(entity.hass.scheduled)
         await entity._async_verify_after_auto_lock(None)
         self.assertIsNone(entity._attr_is_locked)
-        self.assertTrue(entity._attr_available)
+        self.assertFalse(entity._attr_available)
         self.assertEqual(len(entity.hass.scheduled), scheduled_before)
 
-    async def test_failed_lock_verification_does_not_stay_unavailable(self):
+    async def test_failed_lock_verification_stays_unavailable_until_recovery(self):
         entity = self.make_lock(None)
         entity._attr_available = True
         await entity.async_lock()
-        self.assertFalse(entity._attr_available)
+        self.assertIsNone(entity._attr_is_locked)
 
         for _ in range(lock_module.MAX_FOLLOW_UP_READS + 1):
             await entity._async_verify_after_auto_lock(None)
 
-        self.assertTrue(entity._attr_available)
+        self.assertFalse(entity._attr_available)
         self.assertIsNone(entity._attr_is_locked)
 
     async def test_reported_unlock_with_auto_lock_is_read_again(self):
@@ -285,6 +302,108 @@ class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
         await entity.async_update()
         await entity.async_added_to_hass()
         self.assertEqual(entity.hass.scheduled, [])
+
+    async def test_unreported_boolean_is_not_a_confirmed_state(self):
+        entity = self.make_lock(LockReading(unlocked=False))
+        await entity.async_update()
+        self.assertIsNone(entity._attr_is_locked)
+        self.assertTrue(entity._attr_available)
+
+    async def test_poll_clears_previous_state_then_recovers(self):
+        entity = self.make_lock(False)
+        await entity.async_update()
+        self.assertTrue(entity._attr_is_locked)
+        entity._api.state = None
+        await entity.async_update()
+        self.assertIsNone(entity._attr_is_locked)
+        self.assertFalse(entity._attr_available)
+        entity._api.state = True
+        await entity.async_update()
+        self.assertFalse(entity._attr_is_locked)
+        self.assertTrue(entity._attr_available)
+
+    async def test_concurrent_commands_rejected_not_queued(self):
+        entity = self.make_lock(False)
+        started, release = asyncio.Event(), asyncio.Event()
+        async def hold(_device):
+            started.set()
+            await release.wait()
+            return True
+        entity._api.async_unlock = AsyncMock(side_effect=hold)
+        entity._api.async_lock = AsyncMock(return_value=True)
+        task = asyncio.create_task(entity.async_unlock())
+        await started.wait()
+        try:
+            for command in (entity.async_unlock, entity.async_lock):
+                with self.assertRaisesRegex(RuntimeError, "Another lock command"):
+                    await command()
+            entity._api.async_unlock.assert_awaited_once()
+            entity._api.async_lock.assert_not_awaited()
+        finally:
+            release.set()
+            await task
+        self.assertIsNone(entity._attr_is_locked)
+
+    async def test_pre_command_read_cannot_overwrite_unknown_state(self):
+        entity = self.make_lock(False)
+        started, release = asyncio.Event(), asyncio.Event()
+        async def hold(_device):
+            started.set()
+            await release.wait()
+            return LockReading(unlocked=False, reported=True)
+        entity._api.async_read_lock_state = hold
+        task = asyncio.create_task(entity.async_update())
+        await started.wait()
+        await entity.async_unlock()
+        release.set()
+        await task
+        self.assertIsNone(entity._attr_is_locked)
+
+    async def test_cancelled_callback_cannot_override_new_command(self):
+        entity = self.make_lock(False)
+        await entity.async_unlock()
+        old = entity.hass.scheduled[0]["callback"]
+        await entity.async_lock()
+        await old(None)
+        self.assertIsNone(entity._attr_is_locked)
+        self.assertEqual(entity._api.state_calls, 0)
+
+    async def test_command_refusal_surfaces_error_without_optimistic_state(self):
+        entity = self.make_lock(False)
+        await entity.async_update()
+        entity._api.async_unlock = AsyncMock(return_value=False)
+        with self.assertRaisesRegex(RuntimeError, "did not confirm"):
+            await entity.async_unlock()
+        self.assertIsNone(entity._attr_is_locked)
+        self.assertFalse(entity._attr_is_unlocking)
+        self.assertEqual(entity.hass.scheduled[-1]["delay"], lock_module.STATE_RETRY_DELAY)
+
+    async def test_cancelled_command_clears_flags_and_remains_unknown(self):
+        entity = self.make_lock(False)
+        await entity.async_update()
+        entity._api.async_unlock = AsyncMock(side_effect=asyncio.CancelledError)
+        with self.assertRaises(asyncio.CancelledError):
+            await entity.async_unlock()
+        self.assertIsNone(entity._attr_is_locked)
+        self.assertFalse(entity._attr_is_unlocking)
+        self.assertEqual(entity.hass.scheduled[-1]["delay"], lock_module.STATE_RETRY_DELAY)
+
+    async def test_removal_during_read_discards_result(self):
+        entity = self.make_lock(False)
+        started, release = asyncio.Event(), asyncio.Event()
+        async def hold(_device):
+            started.set()
+            await release.wait()
+            return LockReading(unlocked=False, reported=True)
+        entity._api.async_read_lock_state = hold
+        task = asyncio.create_task(entity.async_update())
+        await started.wait()
+        await entity.async_will_remove_from_hass()
+        release.set()
+        await task
+        self.assertIsNone(entity._attr_is_locked)
+        self.assertFalse(entity._attr_available)
+
 
 
 class StatusApi(tuya_api_module.TuyaCloudApi):
@@ -347,21 +466,20 @@ def _status(**datapoints):
 
 
 class TuyaCloudApiLockStateTests(unittest.IsolatedAsyncioTestCase):
-    async def test_auto_lock_enabled_reports_locked_despite_frozen_motor_state(self):
+    async def test_auto_lock_enabled_with_frozen_motor_is_unknown(self):
         api = StatusApi(_status(automatic_lock=True, lock_motor_state=True))
-        self.assertFalse(await api.async_get_lock_state("device"))
-        self.assertEqual(api.paths, [("GET", "/v1.0/iot-03/devices/device/status")])
+        self.assertIsNone(await api.async_get_lock_state("device"))
+        self.assertEqual(api.paths, [("GET", SHADOW), ("GET", STATUS)])
 
-    async def test_auto_lock_disabled_uses_motor_state(self):
-        api = StatusApi(_status(automatic_lock=False, lock_motor_state=True))
-        self.assertTrue(await api.async_get_lock_state("device"))
+    async def test_untimestamped_motor_is_unknown_regardless_of_auto_lock(self):
+        for motor in (True, False):
+            for auto_lock in (True, False):
+                api = StatusApi(_status(automatic_lock=auto_lock, lock_motor_state=motor))
+                self.assertIsNone(await api.async_get_lock_state("device"))
 
-        api = StatusApi(_status(automatic_lock=False, lock_motor_state=False))
-        self.assertFalse(await api.async_get_lock_state("device"))
-
-    async def test_missing_auto_lock_uses_motor_state(self):
+    async def test_missing_auto_lock_untimestamped_motor_is_unknown(self):
         api = StatusApi(_status(lock_motor_state=True))
-        self.assertTrue(await api.async_get_lock_state("device"))
+        self.assertIsNone(await api.async_get_lock_state("device"))
 
     async def test_no_state_datapoints_is_unknown(self):
         api = StatusApi(_status(battery_state="high"))
@@ -371,23 +489,22 @@ class TuyaCloudApiLockStateTests(unittest.IsolatedAsyncioTestCase):
         api = StatusApi({"success": False, "msg": "permission deny"})
         self.assertIsNone(await api.async_get_lock_state("device"))
 
-    async def test_unlock_then_verification_returns_to_locked_with_auto_lock(self):
+    async def test_unlock_then_auto_lock_without_report_stays_unknown(self):
         api = StatusApi(_status(automatic_lock=True, lock_motor_state=True))
         api.async_unlock = FakeApi(False).async_unlock
         entity = lock_module.TuyaSmartLock(api, "device", "Portillon", 5)
         entity.hass = FakeHass()
-
         await entity.async_unlock()
-        self.assertFalse(entity._attr_is_locked)
+        self.assertIsNone(entity._attr_is_locked)
         self.assertEqual(entity.hass.scheduled[0]["delay"], 6)
-
         await entity._async_verify_after_auto_lock(None)
-        self.assertTrue(entity._attr_is_locked)
+        self.assertIsNone(entity._attr_is_locked)
+        self.assertTrue(entity._attr_available)
 
 
 class TuyaCloudApiCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_unlock_uses_door_operate_and_records_server_time(self):
-        api = ScriptedApi({TICKET: [_ticket()], OPERATE: [{"success": True, "t": 1_700_000_000_000}]})
+        api = ScriptedApi({TICKET: [_ticket()], OPERATE: [{"success": True, "result": True, "t": 1_700_000_000_000}]})
         self.assertTrue(await api.async_unlock("device"))
         self.assertEqual([c[1] for c in api.calls], [TICKET, OPERATE])
         self.assertEqual(api.calls[1][2], {"ticket_id": "T1", "open": True})
@@ -424,8 +541,33 @@ class TuyaCloudApiCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c[1] for c in api.calls], [TICKET, OPERATE])
         self.assertEqual(api.calls[1][2], {"ticket_id": "T1", "open": False})
 
+    async def test_contradictory_acceptance_does_not_retry_unlock(self):
+        api = ScriptedApi({TICKET: [_ticket()], OPERATE: [{"success": True, "result": False}]})
+        self.assertFalse(await api.async_unlock("device"))
+        self.assertEqual([c[1] for c in api.calls], [TICKET, OPERATE])
+
+    async def test_transport_failure_records_attempt_before_returning(self):
+        api = ScriptedApi({TICKET: [_ticket()]})
+        original = api._request
+        async def request(method, path, body=None):
+            if path == OPERATE:
+                raise ConnectionError("timeout")
+            return await original(method, path, body)
+        api._request = request
+        with patch.object(tuya_api_module.time, "time", return_value=1234.0):
+            with self.assertRaises(ConnectionError):
+                await api.async_unlock("device")
+        self.assertEqual(api._last_attempt_at["device"], 1234.0)
+        self.assertNotIn("device", api._last_command_at)
+
+
 
 class TuyaCloudApiShadowStateTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        clock = patch.object(tuya_api_module.time, "time", return_value=1100.0)
+        clock.start()
+        self.addCleanup(clock.stop)
+
     def make_api(self, shadow_responses, status_responses=()):
         api = ScriptedApi({SHADOW: list(shadow_responses), STATUS: list(status_responses)})
         api._last_command_at["device"] = 1_000.0
@@ -436,23 +578,23 @@ class TuyaCloudApiShadowStateTests(unittest.IsolatedAsyncioTestCase):
         reading = await api.async_read_lock_state("device")
         self.assertEqual(reading, LockReading(unlocked=True, reported=True, auto_lock=True))
 
-    async def test_frozen_motor_state_falls_back_to_auto_lock(self):
+    async def test_frozen_motor_state_does_not_infer_auto_lock(self):
         # Real-world case: lock_motor_state stuck at "unlocked" for months.
         api = self.make_api([_shadow(automatic_lock=(True, 0), lock_motor_state=(True, 5_000))])
         reading = await api.async_read_lock_state("device")
-        self.assertEqual(reading, LockReading(unlocked=False, reported=False, auto_lock=True))
+        self.assertEqual(reading, LockReading(unlocked=None, reported=False, auto_lock=True))
 
-    async def test_stale_motor_state_without_auto_lock_keeps_previous_rule(self):
+    async def test_stale_motor_state_without_auto_lock_is_unknown(self):
         api = self.make_api([_shadow(automatic_lock=(False, 0), lock_motor_state=(True, 5_000))])
         reading = await api.async_read_lock_state("device")
-        self.assertEqual(reading, LockReading(unlocked=True))
+        self.assertEqual(reading, LockReading(unlocked=None))
 
     async def test_unauthorized_shadow_endpoint_falls_back_and_is_not_retried(self):
         api = self.make_api(
             [{"success": False, "code": 1106, "msg": "permission deny"}],
             [_status(automatic_lock=True, lock_motor_state=True), _status(automatic_lock=True)],
         )
-        self.assertFalse((await api.async_read_lock_state("device")).unlocked)
+        self.assertIsNone((await api.async_read_lock_state("device")).unlocked)
         self.assertTrue(api._shadow_unsupported)
         await api.async_read_lock_state("device")
         self.assertEqual([c[1] for c in api.calls], [SHADOW, STATUS, STATUS])
@@ -462,14 +604,28 @@ class TuyaCloudApiShadowStateTests(unittest.IsolatedAsyncioTestCase):
             [{"success": False, "code": 500, "msg": "system error"}],
             [_status(automatic_lock=False, lock_motor_state=False)],
         )
-        self.assertFalse((await api.async_read_lock_state("device")).unlocked)
+        self.assertIsNone((await api.async_read_lock_state("device")).unlocked)
         self.assertFalse(api._shadow_unsupported)
 
-    async def test_without_command_status_endpoint_is_used(self):
-        api = ScriptedApi({STATUS: [_status(automatic_lock=True, lock_motor_state=True)]})
+    async def test_startup_uses_recent_shadow_report(self):
+        api = ScriptedApi({SHADOW: [_shadow(automatic_lock=(True, 0), lock_motor_state=(False, 1_099_000))]})
         reading = await api.async_read_lock_state("device")
-        self.assertEqual(reading, LockReading(unlocked=False, auto_lock=True))
-        self.assertEqual([c[1] for c in api.calls], [STATUS])
+        self.assertEqual(reading, LockReading(unlocked=False, reported=True, auto_lock=True))
+        self.assertEqual([c[1] for c in api.calls], [SHADOW])
+
+    async def test_startup_expired_future_and_missing_timestamps_are_unknown(self):
+        for stamp in (799_000, 1_101_000, None, True, float("inf")):
+            api = ScriptedApi({SHADOW: [_shadow(lock_motor_state=(False, stamp))]})
+            self.assertIsNone((await api.async_read_lock_state("device")).unlocked)
+
+    async def test_report_at_command_time_is_not_confirmation(self):
+        api = self.make_api([_shadow(lock_motor_state=(False, 1_000_000))])
+        self.assertIsNone((await api.async_read_lock_state("device")).unlocked)
+
+    async def test_uncertain_command_invalidates_pre_attempt_report(self):
+        api = self.make_api([_shadow(lock_motor_state=(False, 1_090_000))])
+        api._last_attempt_at["device"] = 1095
+        self.assertIsNone((await api.async_read_lock_state("device")).unlocked)
 
 
 class TuyaCloudApiDiscoveryTests(unittest.IsolatedAsyncioTestCase):

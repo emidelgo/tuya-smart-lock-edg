@@ -1,11 +1,13 @@
 {
   "domain": "tuya_smart_lock",
   "name": "Tuya Smart Lock",
-  "codeowners": ["@nicolasglg"],
+  "codeowners": [
+    "@emidelgo"
+  ],
   "config_flow": true,
-  "documentation": "https://github.com/nicolasglg/tuya-smart-lock",
+  "documentation": "https://github.com/emidelgo/tuya-smart-lock-edg",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/nicolasglg/tuya-smart-lock/issues",
+  "issue_tracker": "https://github.com/emidelgo/tuya-smart-lock-edg/issues",
   "requirements": [],
-  "version": "1.0.3"
+  "version": "1.1.0"
 }

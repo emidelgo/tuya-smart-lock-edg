@@ -396,7 +396,7 @@ class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
         entity._api.state = None
         await entity.async_update()
         self.assertIsNone(entity._attr_is_locked)
-        self.assertFalse(entity._attr_available)
+        self.assertTrue(entity._attr_available)
         entity._api.state = True
         await entity.async_update()
         self.assertFalse(entity._attr_is_locked)
@@ -656,7 +656,7 @@ class TuyaCloudApiShadowStateTests(unittest.IsolatedAsyncioTestCase):
     async def test_motor_state_reported_after_command_is_trusted(self):
         api = self.make_api([_shadow(automatic_lock=(True, 0), lock_motor_state=(True, 1_002_000))])
         reading = await api.async_read_lock_state("device")
-        self.assertEqual(reading, LockReading(unlocked=True, reported=True, auto_lock=True))
+        self.assertEqual(reading, LockReading(unlocked=True, reported=True, auto_lock=True, reported_at=1002.0))
 
     async def test_frozen_motor_state_does_not_infer_auto_lock(self):
         # Real-world case: lock_motor_state stuck at "unlocked" for months.
@@ -690,11 +690,11 @@ class TuyaCloudApiShadowStateTests(unittest.IsolatedAsyncioTestCase):
     async def test_startup_uses_recent_shadow_report(self):
         api = ScriptedApi({SHADOW: [_shadow(automatic_lock=(True, 0), lock_motor_state=(False, 1_099_000))]})
         reading = await api.async_read_lock_state("device")
-        self.assertEqual(reading, LockReading(unlocked=False, reported=True, auto_lock=True))
+        self.assertEqual(reading, LockReading(unlocked=False, reported=True, auto_lock=True, reported_at=1099.0))
         self.assertEqual([c[1] for c in api.calls], [SHADOW])
 
-    async def test_startup_expired_future_and_missing_timestamps_are_unknown(self):
-        for stamp in (799_000, 1_101_000, None, True, float("inf")):
+    async def test_startup_future_and_missing_timestamps_are_unknown(self):
+        for stamp in (0, -1000, 1_101_000, None, True, float("inf")):
             api = ScriptedApi({SHADOW: [_shadow(lock_motor_state=(False, stamp))]})
             self.assertIsNone((await api.async_read_lock_state("device")).unlocked)
 

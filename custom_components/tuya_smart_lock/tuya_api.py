@@ -29,7 +29,6 @@ _LOGGER = logging.getLogger(__name__)
 # (permission deny, uri path invalid). Other failures are treated as transient.
 _ENDPOINT_NOT_AUTHORIZED_CODES = {1106, 1108}
 _HTTP_TIMEOUT_SECONDS = 15
-MAX_STATE_AGE_SECONDS = 300
 _MAX_DISCOVERY_PAGES = 100
 
 
@@ -45,11 +44,12 @@ def _device_path(template: str, device_id: str) -> str:
 
 @dataclass(frozen=True)
 class LockReading:
-    """Last recent, timestamped device report, not proof of physical position."""
+    """Last timestamped device report, not proof of physical position."""
 
     unlocked: bool | None
     reported: bool = False
     auto_lock: bool = False
+    reported_at: float | None = None
 
 
 def _reading_from_datapoints(
@@ -65,10 +65,10 @@ def _reading_from_datapoints(
     if (
         type(motor) is bool
         and type(motor_time) in (int, float)
-        and now - MAX_STATE_AGE_SECONDS <= motor_time <= now
+        and 0 < motor_time <= now
         and (command_at is None or motor_time > command_at)
     ):
-        return LockReading(unlocked=motor, reported=True, auto_lock=auto_lock)
+        return LockReading(unlocked=motor, reported=True, auto_lock=auto_lock, reported_at=motor_time)
     return LockReading(unlocked=None, auto_lock=auto_lock)
 
 
@@ -88,6 +88,7 @@ class TuyaCloudApi:
         self._shadow_unsupported = False
         self._last_attempt_at: dict[str, float] = {}
         self._latest_motor_report: dict[str, tuple[float, bool | None]] = {}
+        self._command_report_floor: dict[str, float] = {}
 
     async def _ensure_token(self) -> None:
         """Get or refresh the access token."""
@@ -349,6 +350,17 @@ class TuyaCloudApi:
         else:
             self._last_command_at[device_id] = time.time()
 
+    def _record_attempt(self, device_id: str) -> None:
+        """Invalidate all reports already observed before an operating POST."""
+        self._last_attempt_at[device_id] = max(
+            time.time(), self._last_attempt_at.get(device_id, 0)
+        )
+        previous = self._latest_motor_report.get(device_id)
+        if previous is not None:
+            self._command_report_floor[device_id] = max(
+                previous[0], self._command_report_floor.get(device_id, 0)
+            )
+
     async def async_unlock(self, device_id: str) -> bool:
         """Unlock the door via ticket flow."""
         ticket_id = await self._async_get_ticket(device_id)
@@ -356,7 +368,7 @@ class TuyaCloudApi:
             return False
 
         path = _device_path(DOOR_OPERATE_ENDPOINT, device_id)
-        self._last_attempt_at[device_id] = time.time()
+        self._record_attempt(device_id)
         unlock_resp = await self._request("POST", path, {"ticket_id": ticket_id, "open": True})
 
         if unlock_resp.get("success") is True and unlock_resp.get("result") is True:
@@ -383,7 +395,7 @@ class TuyaCloudApi:
             return False
 
         path = _device_path(PASSWORD_FREE_OPEN_DOOR_ENDPOINT, device_id)
-        self._last_attempt_at[device_id] = time.time()
+        self._record_attempt(device_id)
         open_resp = await self._request("POST", path, {"ticket_id": ticket_id})
 
         if open_resp.get("success") is True and open_resp.get("result") is True:
@@ -401,7 +413,7 @@ class TuyaCloudApi:
             return False
 
         path = _device_path(DOOR_OPERATE_ENDPOINT, device_id)
-        self._last_attempt_at[device_id] = time.time()
+        self._record_attempt(device_id)
         lock_resp = await self._request("POST", path, {"ticket_id": ticket_id, "open": False})
 
         if lock_resp.get("success") is not True or lock_resp.get("result") is not True:
@@ -419,10 +431,17 @@ class TuyaCloudApi:
 
     async def async_read_lock_state(self, device_id: str) -> LockReading | None:
         """Use timestamped shadow reports even at startup; status is not proof."""
-        command_at = max(
-            self._last_command_at.get(device_id, 0),
-            self._last_attempt_at.get(device_id, 0),
-        ) or None
+        # Reports may arrive while the operating POST is still in flight.
+        # Use the attempt start, not the later acceptance response timestamp.
+        # A report at/before the attempt is still not a valid new observation.
+        command_at = self._last_attempt_at.get(device_id)
+        if command_at is None:
+            command_at = self._last_command_at.get(device_id)
+        # Never accept a pre-existing report as evidence after a new command,
+        # even if the host clock moved backwards.
+        # Capture the report floor at command time, not on each poll.
+        if command_at is not None:
+            command_at = max(command_at, self._command_report_floor.get(device_id, 0))
         if not self._shadow_unsupported:
             reading = await self._async_read_shadow_state(device_id, command_at)
             if reading is not None:
@@ -431,8 +450,9 @@ class TuyaCloudApi:
         path = _device_path(STATUS_ENDPOINT, device_id)
         resp = await self._request("GET", path)
 
-        if not resp.get("success"):
-            _LOGGER.error("Failed to get status")
+        if resp.get("success") is not True:
+            code = resp.get("code")
+            _LOGGER.warning("Failed to get status (Tuya code: %s)", code if type(code) is int else "unknown")
             return None
 
         result = resp.get("result")
@@ -450,10 +470,11 @@ class TuyaCloudApi:
         path = _device_path(SHADOW_PROPERTIES_ENDPOINT, device_id)
         resp = await self._request("GET", path)
 
-        if not resp.get("success"):
+        if resp.get("success") is not True:
             if type(resp.get("code")) is int and resp["code"] in _ENDPOINT_NOT_AUTHORIZED_CODES:
                 self._shadow_unsupported = True
-            _LOGGER.debug("Shadow properties unavailable")
+            code = resp.get("code")
+            _LOGGER.debug("Shadow properties unavailable (Tuya code: %s)", code if type(code) is int else "unknown")
             return None
 
         result = resp.get("result")

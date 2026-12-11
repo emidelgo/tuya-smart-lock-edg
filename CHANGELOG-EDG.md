@@ -1,3 +1,12 @@
+# EDG 1.1.1 — Auto-lock-aware adaptive reads (candidate)
+
+- Reduce nominal ordinary polling from 60 to 30 seconds. This is a fixed interval; no options-flow or configuration migration is introduced. One GET per ordinary update would mean 2,880 requests/day per entity (86,400 per 30 days), excluding additional GETs, token refresh, commands and fallback paths.
+- After an accepted unlock, schedule read-only checks at nominal 1, 3 and 7 seconds and at the configured device auto-lock delay plus 1, 4 and 10 seconds. Sort and deduplicate, at most six reads. Always keep a check at or after the expected auto-lock window, even if an earlier read reports locked or the auto-lock flag is missing. Once at or after that window, stop if a usable locked report arrives; otherwise exhaust the budget. Device delay is read at setup (fallback 3 seconds), not inferred physical state. After accepted lock, check at nominal 1, 3, 7 and 15 seconds, stopping on a usable locked report. These are minimum nominal offsets after command acceptance: request time and scheduling can increase delay.
+- Keep strict timestamp validation, cancellation across command generations, command overlap rejection and no optimistic state from 1.1.0. No automatic closing or reopening; the device controls auto-lock. No changes to API endpoints or command payloads. An external unlock/relock shorter than polling can be missed; the shadow API can also omit intermediate reports. The earlier-than-acceptance report filter and five-minute freshness policy remain unchanged.
+- Python 3.13.5: 99 offline unittest tests passed (8 additional compared with 1.1.0). No live HA/HACS/Tuya, physical lock, hosted CI, or Python 3.14 tests. Check real quota, physical behavior and cloud latency before stable release. No new runtime dependencies, configuration migration or remote GitHub changes.
+
+---
+
 # EDG 1.1.0 — release candidate
 
 - Require explicit Boolean `success` and `result` for lock/unlock acceptance; an ambiguous success never triggers another command. This is intentionally stricter than 1.0.6 and may affect nonconforming models.

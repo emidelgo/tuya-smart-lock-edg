@@ -188,15 +188,15 @@ class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(entity._attr_available)
         self.assertIsNone(entity._attr_is_locked)
         self.assertEqual(len(entity.hass.scheduled), 1)
-        self.assertEqual(entity.hass.scheduled[0]["delay"], 5)
+        self.assertEqual(entity.hass.scheduled[0]["delay"], 1)
 
-    async def test_unlock_schedules_one_shot_verification_with_polling(self):
+    async def test_unlock_schedules_early_verification_with_polling(self):
         entity = self.make_lock(False)
         await entity.async_unlock()
         self.assertTrue(entity._attr_should_poll)
         self.assertEqual(len(entity.hass.scheduled), 1)
         scheduled = entity.hass.scheduled[0]
-        self.assertEqual(scheduled["delay"], 4)
+        self.assertEqual(scheduled["delay"], 1)
         self.assertTrue(callable(scheduled["callback"]))
 
     async def test_transport_failure_clears_command_flags_and_verifies(self):
@@ -232,18 +232,16 @@ class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
     async def test_failed_verification_retries_then_reports_unknown(self):
         entity = self.make_lock(None)
         await entity.async_unlock()
-        self.assertIsNone(entity._attr_is_locked)
-
-        for attempt in range(lock_module.MAX_FOLLOW_UP_READS):
-            await entity._async_verify_after_auto_lock(None)
+        offsets = [1, 3, 4, 7, 13]
+        delays = [offsets[0]] + [b - a for a, b in zip(offsets, offsets[1:])]
+        for index, delay in enumerate(delays):
+            scheduled = entity.hass.scheduled[index]
+            self.assertEqual(scheduled["delay"], delay)
+            await scheduled["callback"](None)
             self.assertIsNone(entity._attr_is_locked)
-            self.assertEqual(entity.hass.scheduled[-1]["delay"], lock_module.STATE_RETRY_DELAY)
-
-        scheduled_before = len(entity.hass.scheduled)
-        await entity._async_verify_after_auto_lock(None)
-        self.assertIsNone(entity._attr_is_locked)
         self.assertFalse(entity._attr_available)
-        self.assertEqual(len(entity.hass.scheduled), scheduled_before)
+        self.assertEqual(len(entity.hass.scheduled), len(delays))
+        self.assertEqual(entity._api.state_calls, len(delays))
 
     async def test_failed_lock_verification_stays_unavailable_until_recovery(self):
         entity = self.make_lock(None)
@@ -261,33 +259,115 @@ class TuyaSmartLockVerificationTests(unittest.IsolatedAsyncioTestCase):
         entity = self.make_lock(LockReading(unlocked=True, reported=True, auto_lock=True))
         await entity.async_unlock()
 
-        await entity._async_verify_after_auto_lock(None)
+        await entity.hass.scheduled[0]["callback"](None)
         self.assertFalse(entity._attr_is_locked)
-        self.assertEqual(entity.hass.scheduled[-1]["delay"], 4)
+        self.assertEqual(entity.hass.scheduled[-1]["delay"], 2)
+        await entity.hass.scheduled[1]["callback"](None)
+        self.assertFalse(entity._attr_is_locked)
+        self.assertEqual(entity.hass.scheduled[-1]["delay"], 1)
 
         entity._api.state = LockReading(unlocked=False, reported=True, auto_lock=True)
         scheduled_before = len(entity.hass.scheduled)
-        await entity._async_verify_after_auto_lock(None)
+        await entity.hass.scheduled[2]["callback"](None)
         self.assertTrue(entity._attr_is_locked)
         self.assertEqual(len(entity.hass.scheduled), scheduled_before)
 
     async def test_reported_unlock_follow_up_reads_are_bounded(self):
         entity = self.make_lock(LockReading(unlocked=True, reported=True, auto_lock=True))
+        entity._api.async_unlock = AsyncMock(return_value=True)
+        entity._api.async_lock = AsyncMock(return_value=True)
         await entity.async_unlock()
 
-        for _ in range(lock_module.MAX_FOLLOW_UP_READS + 2):
-            await entity._async_verify_after_auto_lock(None)
-
-        # One verification from the unlock, then at most MAX_FOLLOW_UP_READS follow-ups.
-        self.assertEqual(len(entity.hass.scheduled), 1 + lock_module.MAX_FOLLOW_UP_READS)
+        for index in range(5):
+            await entity.hass.scheduled[index]["callback"](None)
+        self.assertEqual(len(entity.hass.scheduled), 5)
         self.assertFalse(entity._attr_is_locked)
+        entity._api.async_unlock.assert_awaited_once()
+        entity._api.async_lock.assert_not_awaited()
 
-    async def test_reported_unlock_without_auto_lock_is_not_read_again(self):
+    async def test_missing_auto_lock_flag_does_not_skip_post_window_read(self):
         entity = self.make_lock(LockReading(unlocked=True, reported=True, auto_lock=False))
         await entity.async_unlock()
-        await entity._async_verify_after_auto_lock(None)
-        self.assertEqual(len(entity.hass.scheduled), 1)
+        await entity.hass.scheduled[0]["callback"](None)
+        self.assertEqual(len(entity.hass.scheduled), 2)
         self.assertFalse(entity._attr_is_locked)
+
+    async def test_early_locked_report_does_not_skip_auto_lock_window(self):
+        entity = self.make_lock(False)
+        await entity.async_unlock()
+        await entity.hass.scheduled[0]["callback"](None)
+        self.assertTrue(entity._attr_is_locked)
+        self.assertEqual(len(entity.hass.scheduled), 2)
+        await entity.hass.scheduled[1]["callback"](None)
+        self.assertEqual(len(entity.hass.scheduled), 3)
+        await entity.hass.scheduled[2]["callback"](None)
+        self.assertEqual(len(entity.hass.scheduled), 3)
+
+    async def test_long_auto_lock_delay_keeps_post_window_check(self):
+        entity = self.make_lock(False)
+        entity._auto_lock_time = 20
+        await entity.async_unlock()
+        for index in range(3):
+            await entity.hass.scheduled[index]["callback"](None)
+        self.assertEqual([x["delay"] for x in entity.hass.scheduled], [1, 2, 4, 14])
+        await entity.hass.scheduled[3]["callback"](None)
+        self.assertEqual(len(entity.hass.scheduled), 4)
+
+    async def test_lock_report_stops_fast_checks(self):
+        entity = self.make_lock(False)
+        await entity.async_lock()
+        await entity.hass.scheduled[0]["callback"](None)
+        self.assertTrue(entity._attr_is_locked)
+        self.assertEqual(len(entity.hass.scheduled), 1)
+
+    async def test_lock_still_unlocked_gets_bounded_fast_reads(self):
+        entity = self.make_lock(True)
+        await entity.async_lock()
+        for index in range(4):
+            await entity.hass.scheduled[index]["callback"](None)
+        self.assertEqual([x["delay"] for x in entity.hass.scheduled], [1, 2, 4, 8])
+        self.assertFalse(entity._attr_is_locked)
+
+    async def test_zero_auto_lock_delay_has_positive_unique_offsets(self):
+        entity = self.make_lock(None)
+        entity._auto_lock_time = 0
+        await entity.async_unlock()
+        for index in range(5):
+            await entity.hass.scheduled[index]["callback"](None)
+        self.assertEqual([x["delay"] for x in entity.hass.scheduled], [1, 2, 1, 3, 3])
+        self.assertIsNone(entity._attr_is_locked)
+
+    async def test_unreported_locked_does_not_end_burst(self):
+        entity = self.make_lock(LockReading(unlocked=False, reported=False, auto_lock=True))
+        await entity.async_unlock()
+        for index in range(5):
+            await entity.hass.scheduled[index]["callback"](None)
+            self.assertIsNone(entity._attr_is_locked)
+        self.assertEqual(len(entity.hass.scheduled), 5)
+
+    async def test_running_fast_read_cannot_replace_new_command_schedule(self):
+        entity = self.make_lock(False)
+        await entity.async_unlock()
+        started, release = asyncio.Event(), asyncio.Event()
+        async def hold(_device):
+            started.set()
+            await release.wait()
+            return LockReading(unlocked=False, reported=True)
+        entity._api.async_read_lock_state = hold
+        old = asyncio.create_task(entity.hass.scheduled[0]["callback"](None))
+        await started.wait()
+        try:
+            await entity.async_lock()
+            current = entity.hass.scheduled[-1]
+        finally:
+            release.set()
+            await old
+        self.assertEqual(len(entity.hass.scheduled), 2)
+        self.assertFalse(current["cancelled"])
+        self.assertIsNone(entity._attr_is_locked)
+
+    async def test_poll_interval_is_thirty_seconds(self):
+        self.assertEqual(lock_module.SCAN_INTERVAL.total_seconds(), 30)
 
     async def test_added_unavailable_entity_retries_initial_read(self):
         entity = self.make_lock(None)
@@ -496,7 +576,7 @@ class TuyaCloudApiLockStateTests(unittest.IsolatedAsyncioTestCase):
         entity.hass = FakeHass()
         await entity.async_unlock()
         self.assertIsNone(entity._attr_is_locked)
-        self.assertEqual(entity.hass.scheduled[0]["delay"], 6)
+        self.assertEqual(entity.hass.scheduled[0]["delay"], 1)
         await entity._async_verify_after_auto_lock(None)
         self.assertIsNone(entity._attr_is_locked)
         self.assertTrue(entity._attr_available)

@@ -96,7 +96,7 @@ class PackageSecurityTests(unittest.TestCase):
         manifest = json.loads((self.root / 'custom_components/tuya_smart_lock/manifest.json').read_text())
         self.assertEqual(manifest['domain'], 'tuya_smart_lock')
         self.assertEqual(manifest['requirements'], [])
-        self.assertEqual(manifest['version'], '1.1.0')
+        self.assertEqual(manifest['version'], '1.1.1')
         self.assertTrue(manifest['config_flow'])
         self.assertIsInstance(json.loads((self.root / 'hacs.json').read_text())['name'], str)
 

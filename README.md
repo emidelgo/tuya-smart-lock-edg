@@ -73,7 +73,7 @@ Based on [the original Tuya Smart Lock project](https://github.com/nicolasglg/tu
 
 ## Installation
 
-**EDG 1.1.1 is a release candidate, not a production-ready release.** Read the [Italian installation and commissioning guide](docs/INSTALLAZIONE-E-COLLAUDO.md) before publishing or installing it.
+**EDG 1.1.2 is a release candidate, not a production-ready release.** Read the [Italian installation and commissioning guide](docs/INSTALLAZIONE-E-COLLAUDO.md) before publishing or installing it.
 
 ### HACS (recommended)
 
@@ -109,7 +109,7 @@ If you have multiple locks, add the integration once per device.
 
 ## Supported devices
 
-**Reported tested by upstream (not independently validated for EDG 1.1.1):**
+**Reported tested by upstream (not independently validated for EDG 1.1.2):**
 - Tuya Access Control (category `mk`, model WIFI_A)
 
 **Should work with any Tuya lock/access control device that supports the Smart Lock Cloud API, including categories:**
@@ -128,8 +128,8 @@ If your lock device uses the Tuya ticket-based unlock flow, it should work. If i
 
 - **Cloud-only**: Tuya locks do not support local control. Commands go through the Tuya Cloud API. If your internet is down, you can still use the physical keypad/badge/fingerprint on the device itself.
 - **API trial renewal**: IoT Core and Smart Lock Open Service are free but require renewal approximately every 6 months on iot.tuya.com.
-- **Conservative state (EDG 1.1.1 candidate)**: A command is treated as accepted only when both `success` and `result` are Boolean true. Acceptance by the cloud is not confirmation of physical movement. Both lock and unlock invalidate the previous state. No inferred locked state from auto-lock.
-- **Timestamped reports**: `lock_motor_state` must be a Boolean in a timestamped shadow report no more than 300 seconds old and strictly newer than the last command attempt/acceptance recorded in this process. Out-of-order reports and conflicting reports at the same timestamp are also rejected during the current process lifetime. Otherwise the state is `unknown`; cloud read failures make it `unavailable`. A fresh cloud report is still not independent proof of physical bolt position. Devices that only report on changes may regularly show `unknown`, as may devices lacking shadow permissions. Keep the host clock synchronized.
+- **Conservative state (EDG 1.1.2 candidate)**: A command is treated as accepted only when both `success` and `result` are Boolean true. Acceptance by the cloud is not confirmation of physical movement. Both lock and unlock invalidate the previous state. No inferred locked state from auto-lock.
+- **Timestamped reports**: `lock_motor_state` must be a Boolean in a timestamped shadow report (positive, not in the future). A successful read may return the same historical report indefinitely, including at startup. After a command, only a report strictly newer than the recorded operating attempt and the previous observed report floor can establish the displayed state. Reports produced before the response arrives can be accepted; old, out-of-order, conflicting, or untimestamped reports cannot establish a new state. A failed read clears the displayed state immediately; an already available entity becomes unavailable after three consecutive failed reads. A transport failure during a command still makes it unavailable immediately. Successful reads recover availability. The attributes `last_successful_read`, `last_reported_state`, `last_reported_at`, `consecutive_read_failures`, and `last_read_status` expose the distinction. An old report is not proof of present physical bolt position or device connectivity: the cloud may retain it even while the lock is offline. Keep the host clock synchronized.
 - **Polling**: Home Assistant is configured to read approximately every 30 seconds. After a successful unlock, read at nominal offsets 1, 3 and 7 seconds plus auto-lock delay + 1, + 4 and + 10 seconds (deduplicated, at most six reads); stop on a usable locked report at or after the expected auto-lock window. After a successful lock, read at nominal offsets 1, 3, 7 and 15 seconds, stopping on a usable locked report. Actual timing includes cloud request duration. These reads never send another command. The polling interval is fixed in this candidate. This is not real-time push and may consume 2,880 or more API requests per day per entity; check your API quota. Short external unlocks may not be observed at all.
 - **Concurrent actions**: A second command arriving while the first is running is rejected by the same entity, not queued by this integration. Later commands, other integrations, and remote cloud clients are not blocked. Do not retry an uncertain command automatically.
 - **Bluetooth locks behind a gateway**: Commands may be delayed while the lock wakes. The cloud response alone does not establish that the door opened or closed.

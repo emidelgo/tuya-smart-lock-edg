@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 
@@ -23,6 +23,7 @@ SCAN_INTERVAL = timedelta(seconds=30)
 PARALLEL_UPDATES = 0
 # Seconds before retrying a state read that failed or returned nothing usable.
 STATE_RETRY_DELAY = 15
+MAX_CONSECUTIVE_READ_FAILURES = 3
 # Follow-up reads for startup and uncertain commands (read-only).
 MAX_FOLLOW_UP_READS = 3
 # Nominal seconds after command acceptance, not a physical state prediction.
@@ -86,6 +87,11 @@ class TuyaSmartLock(LockEntity):
         self._generation = 0
         self._removed = False
         self._read_lock = asyncio.Lock()
+        self._consecutive_read_failures = 0
+        self._last_successful_read = None
+        self._last_reported_state = None
+        self._last_reported_at = None
+        self._last_read_status = "not_read"
 
     @property
     def device_info(self):
@@ -94,6 +100,17 @@ class TuyaSmartLock(LockEntity):
             "identifiers": {("tuya", self._device_id)},
             "name": self._device_name,
             "manufacturer": "Tuya",
+        }
+
+    @property
+    def extra_state_attributes(self):
+        """Expose report age separately from cloud connectivity, no secrets."""
+        return {
+            "last_successful_read": self._last_successful_read,
+            "last_reported_state": self._last_reported_state,
+            "last_reported_at": self._last_reported_at,
+            "consecutive_read_failures": self._consecutive_read_failures,
+            "last_read_status": self._last_read_status,
         }
 
     async def async_added_to_hass(self) -> None:
@@ -116,11 +133,30 @@ class TuyaSmartLock(LockEntity):
             reading = await self._async_get_real_state()
             if self._removed or self._command_active or generation != self._generation:
                 return None
-            self._attr_available = reading is not None
-            if reading is None or not reading.reported or type(reading.unlocked) is not bool:
+            if reading is None:
+                self._consecutive_read_failures += 1
+                self._last_read_status = "read_failed"
+                # Never present the last report as current after a failed read.
                 self._attr_is_locked = None
+                if self._consecutive_read_failures >= MAX_CONSECUTIVE_READ_FAILURES:
+                    if self._attr_available:
+                        _LOGGER.warning("Lock state unavailable after consecutive read failures")
+                    self._attr_available = False
+                return None
+            self._consecutive_read_failures = 0
+            self._last_successful_read = datetime.now(timezone.utc).isoformat()
+            self._attr_available = True
+            if not reading.reported or type(reading.unlocked) is not bool:
+                self._attr_is_locked = None
+                self._last_read_status = "no_usable_report"
                 return None
             self._attr_is_locked = not reading.unlocked
+            self._last_read_status = "reported"
+            self._last_reported_state = "unlocked" if reading.unlocked else "locked"
+            self._last_reported_at = (
+                datetime.fromtimestamp(reading.reported_at, timezone.utc).isoformat()
+                if reading.reported_at is not None else None
+            )
             return reading
 
     async def _async_get_real_state(self):
@@ -136,8 +172,7 @@ class TuyaSmartLock(LockEntity):
             ValueError,
         ) as err:
             _LOGGER.warning(
-                "Could not read lock state for %s: %s",
-                self._device_id,
+                "Could not read lock state: %s",
                 type(err).__name__,
             )
             return None
@@ -239,8 +274,6 @@ class TuyaSmartLock(LockEntity):
             return
         generation = self._generation
         self._cancel_verify = None
-        was_available = self._attr_available
-        previous_state = self._attr_is_locked
         reading = await self._async_refresh()
         if self._removed or self._command_active or generation != self._generation:
             return
@@ -273,7 +306,5 @@ class TuyaSmartLock(LockEntity):
             self._follow_up_reads += 1
             self._schedule_verification(self._auto_lock_time + 1)
 
-        if self._attr_available == was_available and self._attr_is_locked == previous_state:
-            return
+        # Diagnostics change even when the reported lock state does not.
         self.async_write_ha_state()
-

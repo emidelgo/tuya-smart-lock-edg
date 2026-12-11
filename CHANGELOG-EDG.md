@@ -1,3 +1,13 @@
+# EDG 1.1.2 — State persistence and diagnostics (candidate)
+
+- Remove the 300-second expiry of valid timestamped shadow reports. Tuya may return the same report when the device is idle. Display the last reported state while reads succeed and remain consistent, including at startup; never infer locked from automatic locking. The report can be arbitrarily old and cannot establish current physical position or device online status.
+- Keep strict timestamp validation, reject future, missing, contradictory and out-of-order reports. A new operating attempt invalidates the previously observed report, even across a backwards host-clock adjustment in the current process. Accept reports newer than the attempt start even if they precede the HTTP acceptance response. Host clock synchronization remains important. No command retries or endpoint/payload changes.
+- Clear displayed state on the first failed read; an already available entity becomes unavailable at three consecutive read failures. Any successful read resets the counter; a usable report is required for locked/unlocked. Startup without a successful read stays unavailable; command transport failure still causes immediate unavailability. No change to 30-second fixed polling or adaptive auto-lock reads.
+- Expose diagnostic attributes `last_successful_read`, `last_reported_state`, `last_reported_at`, `consecutive_read_failures`, `last_read_status`; update them on scheduled reads as well. Log exception class and numeric Tuya status codes only for the updated paths, not raw payloads or identifiers.
+- 107 offline unittest tests passed with Python 3.13.5, including eight additional tests for idle reports, clock rollback, command response timing, read failure threshold and diagnostic recovery. No live HA/HACS/Tuya, physical lock, hosted CI or Python 3.14 validation. Keep as release candidate. No runtime dependencies or configuration migration.
+
+---
+
 # EDG 1.1.1 — Auto-lock-aware adaptive reads (candidate)
 
 - Reduce nominal ordinary polling from 60 to 30 seconds. This is a fixed interval; no options-flow or configuration migration is introduced. One GET per ordinary update would mean 2,880 requests/day per entity (86,400 per 30 days), excluding additional GETs, token refresh, commands and fallback paths.

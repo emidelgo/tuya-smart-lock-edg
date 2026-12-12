@@ -1,3 +1,12 @@
+# EDG 1.2.0 - Experimental real-time cloud push (candidate)
+
+- Opt-in options flow for native Tuya Message Service. Share one production subscription per project in HA; filter events to configured devices. Do not share that subscription with other consumers. Default stays REST polling. New pinned runtime dependency `pulsar-client==3.13.0`; use HA's existing `cryptography` for AES-GCM. Native consumer is read-only, with strict TLS certificate/hostname checks and reconnect backoff. Native connection remains unverified.
+- Verify documented envelope signature and GCM tag, accept only IoT Core `devicePropertyMessage` / `deviceOnline` / `deviceOffline`. Reject stale, future, malformed, conflicting and unrelated reports. Legacy duplicates are ignored; equal motor reports are deduplicated. Never generate commands from events. Do not publish raw diagnostic logs.
+- Enable low-frequency REST resynchronization (one hour) only after a valid fresh motor report on the current push connection; otherwise keep the 30-second fallback. After a successful command in healthy push mode, a single delayed safety read is planned if the expected motor confirmation sequence is absent. Preserve the 1.1.2 adaptive reads in fallback. No inferred lock from auto-lock settings. Connection and last accepted motor event diagnostics are exposed.
+- 132 tests passed locally on Python 3.13.5, including 25 new tests. Crypto tests used cryptography 46.0.4; CI without cryptography skips five tests. Native Pulsar not installed here; transport options mocked. No live HA/HACS, broker, real lock, dependency installation or Python 3.14 tests. No remote commits. Keep as prerelease. See `docs/PUSH-1.2.0.md` for production rules, compatibility, security tradeoffs and rollback.
+
+---
+
 # EDG 1.1.2 — State persistence and diagnostics (candidate)
 
 - Remove the 300-second expiry of valid timestamped shadow reports. Tuya may return the same report when the device is idle. Display the last reported state while reads succeed and remain consistent, including at startup; never infer locked from automatic locking. The report can be arbitrarily old and cannot establish current physical position or device online status.

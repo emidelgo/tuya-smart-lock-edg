@@ -498,7 +498,20 @@ class TuyaCloudApi:
         reading = _reading_from_datapoints(values, times, command_at)
         if not reading.reported:
             return reading
-        report_time = times["lock_motor_state"]
+        return self._accept_report(device_id, reading)
+
+    def accept_push_report(self, device_id: str, unlocked: bool, timestamp: float) -> LockReading:
+        """Apply the same command floor and monotonic report checks as REST."""
+        command_at = self._last_attempt_at.get(device_id, self._last_command_at.get(device_id))
+        if command_at is not None:
+            command_at = max(command_at, self._command_report_floor.get(device_id, 0))
+        reading = _reading_from_datapoints(
+            {"lock_motor_state": unlocked}, {"lock_motor_state": timestamp}, command_at
+        )
+        return self._accept_report(device_id, reading) if reading.reported else reading
+
+    def _accept_report(self, device_id: str, reading: LockReading) -> LockReading:
+        report_time = reading.reported_at
         previous = self._latest_motor_report.get(device_id)
         if previous is not None:
             if report_time < previous[0]:

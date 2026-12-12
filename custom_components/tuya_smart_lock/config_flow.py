@@ -2,12 +2,14 @@
 
 import logging
 
+from homeassistant.core import callback
+
 import voluptuous as vol
 
 from homeassistant import config_entries
 from homeassistant.helpers.selector import TextSelector, TextSelectorConfig, TextSelectorType
 
-from .const import CONF_ACCESS_ID, CONF_ACCESS_SECRET, CONF_API_REGION, CONF_DEVICE_ID, CONF_DEVICE_NAME, DOMAIN
+from .const import CONF_ACCESS_ID, CONF_ACCESS_SECRET, CONF_API_REGION, CONF_DEVICE_ID, CONF_DEVICE_NAME, CONF_ENABLE_PUSH, DOMAIN
 from .tuya_api import TuyaCloudApi
 
 _LOGGER = logging.getLogger(__name__)
@@ -27,6 +29,11 @@ class TuyaSmartLockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Tuya Smart Lock."""
 
     VERSION = 1
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry):
+        return TuyaSmartLockOptionsFlow()
 
     def __init__(self) -> None:
         self._api: TuyaCloudApi | None = None
@@ -123,4 +130,18 @@ class TuyaSmartLockConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 }
             ),
             errors=errors,
+        )
+
+
+class TuyaSmartLockOptionsFlow(config_entries.OptionsFlow):
+    """Opt in to the experimental project-level consumer."""
+
+    async def async_step_init(self, user_input=None):
+        if user_input is not None:
+            return self.async_create_entry(title="", data=user_input)
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema({
+                vol.Required(CONF_ENABLE_PUSH, default=self.config_entry.options.get(CONF_ENABLE_PUSH, False)): bool,
+            }),
         )

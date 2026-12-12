@@ -1,0 +1,13 @@
+{
+  "options": {
+    "step": {
+      "init": {
+        "title": "Aggiornamento stato",
+        "description": "Push cloud sperimentale. Abilitare Message Service in produzione con AES-GCM. Il polling REST rimane come riserva.",
+        "data": {
+          "enable_push": "Abilita notifiche push Tuya sperimentali"
+        }
+      }
+    }
+  }
+}

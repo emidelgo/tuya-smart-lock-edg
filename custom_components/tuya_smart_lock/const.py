@@ -7,6 +7,7 @@ CONF_ACCESS_SECRET = "access_secret"
 CONF_DEVICE_ID = "device_id"
 CONF_DEVICE_NAME = "device_name"
 CONF_API_REGION = "api_region"
+CONF_ENABLE_PUSH = "enable_push"
 
 # Tuya Cloud data centers: https://developer.tuya.com/en/docs/iot/api-request?id=Ka4a8uuo1j4t4
 API_REGIONS = {

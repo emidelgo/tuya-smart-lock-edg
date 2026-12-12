@@ -73,7 +73,7 @@ Based on [the original Tuya Smart Lock project](https://github.com/nicolasglg/tu
 
 ## Installation
 
-**EDG 1.1.2 is a release candidate, not a production-ready release.** Read the [Italian installation and commissioning guide](docs/INSTALLAZIONE-E-COLLAUDO.md) before publishing or installing it.
+**EDG 1.2.0 is a release candidate, not a production-ready release.** Read the [Italian installation and commissioning guide](docs/INSTALLAZIONE-E-COLLAUDO.md) before publishing or installing it.
 
 ### HACS (recommended)
 
@@ -107,9 +107,13 @@ The integration will automatically discover lock devices linked to your Tuya acc
 
 If you have multiple locks, add the integration once per device.
 
+### Optional experimental push (EDG 1.2.0)
+
+The existing configuration is preserved. After enabling production Message Service rules and AES-GCM in the Tuya project, enable **Enable experimental Tuya push** in the integration options. Read the [Italian push commissioning guide](docs/PUSH-1.2.0.md) before enabling this feature. It uses the project-level default production subscription; do not share that subscription with another consumer. A confirmed fresh motor event is required before reducing REST requests. No push event can initiate lock or unlock commands.
+
 ## Supported devices
 
-**Reported tested by upstream (not independently validated for EDG 1.1.2):**
+**Reported tested by upstream (not independently validated for EDG 1.2.0):**
 - Tuya Access Control (category `mk`, model WIFI_A)
 
 **Should work with any Tuya lock/access control device that supports the Smart Lock Cloud API, including categories:**
@@ -128,9 +132,10 @@ If your lock device uses the Tuya ticket-based unlock flow, it should work. If i
 
 - **Cloud-only**: Tuya locks do not support local control. Commands go through the Tuya Cloud API. If your internet is down, you can still use the physical keypad/badge/fingerprint on the device itself.
 - **API trial renewal**: IoT Core and Smart Lock Open Service are free but require renewal approximately every 6 months on iot.tuya.com.
-- **Conservative state (EDG 1.1.2 candidate)**: A command is treated as accepted only when both `success` and `result` are Boolean true. Acceptance by the cloud is not confirmation of physical movement. Both lock and unlock invalidate the previous state. No inferred locked state from auto-lock.
+- **Conservative state (EDG 1.2.0 candidate)**: A command is treated as accepted only when both `success` and `result` are Boolean true. Acceptance by the cloud is not confirmation of physical movement. Both lock and unlock invalidate the previous state. No inferred locked state from auto-lock.
 - **Timestamped reports**: `lock_motor_state` must be a Boolean in a timestamped shadow report (positive, not in the future). A successful read may return the same historical report indefinitely, including at startup. After a command, only a report strictly newer than the recorded operating attempt and the previous observed report floor can establish the displayed state. Reports produced before the response arrives can be accepted; old, out-of-order, conflicting, or untimestamped reports cannot establish a new state. A failed read clears the displayed state immediately; an already available entity becomes unavailable after three consecutive failed reads. A transport failure during a command still makes it unavailable immediately. Successful reads recover availability. The attributes `last_successful_read`, `last_reported_state`, `last_reported_at`, `consecutive_read_failures`, and `last_read_status` expose the distinction. An old report is not proof of present physical bolt position or device connectivity: the cloud may retain it even while the lock is offline. Keep the host clock synchronized.
-- **Polling**: Home Assistant is configured to read approximately every 30 seconds. After a successful unlock, read at nominal offsets 1, 3 and 7 seconds plus auto-lock delay + 1, + 4 and + 10 seconds (deduplicated, at most six reads); stop on a usable locked report at or after the expected auto-lock window. After a successful lock, read at nominal offsets 1, 3, 7 and 15 seconds, stopping on a usable locked report. Actual timing includes cloud request duration. These reads never send another command. The polling interval is fixed in this candidate. This is not real-time push and may consume 2,880 or more API requests per day per entity; check your API quota. Short external unlocks may not be observed at all.
+- **Polling fallback**: When push is disabled or not confirmed, Home Assistant is configured to read approximately every 30 seconds. After a successful unlock, read at nominal offsets 1, 3 and 7 seconds plus auto-lock delay + 1, + 4 and + 10 seconds (deduplicated, at most six reads); stop on a usable locked report at or after the expected auto-lock window. After a successful lock, read at nominal offsets 1, 3, 7 and 15 seconds, stopping on a usable locked report. Actual timing includes cloud request duration. These reads never send another command. The polling interval is fixed in this candidate. Fallback is not real-time push and may consume 2,880 or more API requests per day per entity; check your API quota. Short external unlocks may not be observed at all.
+- **Experimental push**: The timer checks every 30 seconds, but while push is active REST reads are suppressed until one-hour resynchronization or a necessary safety check. Disconnects resume fallback; a valid new motor report is required to activate push again. Only production IoT Core protocols 1000/1001 with AES-GCM and valid signatures are used. The pinned native dependency `pulsar-client==3.13.0` requires a compatible wheel. Push is off by default. See the [limitations and setup](docs/PUSH-1.2.0.md).
 - **Concurrent actions**: A second command arriving while the first is running is rejected by the same entity, not queued by this integration. Later commands, other integrations, and remote cloud clients are not blocked. Do not retry an uncertain command automatically.
 - **Bluetooth locks behind a gateway**: Commands may be delayed while the lock wakes. The cloud response alone does not establish that the door opened or closed.
 - **Doorbell / visitor-request locks**: some Wi-Fi video and photo locks (often `jtmspro` / `photolock`) only accept a remote unlock while a visitor request (doorbell press or live video) is active. Outside that window, the cloud ignores unlock commands. The integration cannot open that window.
@@ -140,7 +145,7 @@ If your lock device uses the Tuya ticket-based unlock flow, it should work. If i
 
 ## Development and security
 
-Run offline tests with `python -m unittest discover -s tests -v` (no additional test packages required). The automatic CI uses pinned checkout and setup-python actions, read-only permissions and job timeouts. Dependabot proposes action updates for manual review. The HACS and hassfest workflow examples are deliberately outside `.github/workflows` until their upstream references and mutable container images can be reviewed and pinned. They are not active workflows. See [validator review](docs/VALIDATOR-REVIEW.md). See [SECURITY.md](SECURITY.md) and [CHANGELOG-EDG.md](CHANGELOG-EDG.md). Never commit credentials or raw device logs.
+Run offline tests with `python -m unittest discover -s tests -v` (minimal suite needs no additional test packages; five AES-GCM tests require cryptography, already supplied by Home Assistant). The automatic CI uses pinned checkout and setup-python actions, read-only permissions and job timeouts. Dependabot proposes action updates for manual review. The HACS and hassfest workflow examples are deliberately outside `.github/workflows` until their upstream references and mutable container images can be reviewed and pinned. They are not active workflows. See [validator review](docs/VALIDATOR-REVIEW.md). See [SECURITY.md](SECURITY.md) and [CHANGELOG-EDG.md](CHANGELOG-EDG.md). Never commit credentials or raw device logs.
 
 ## Troubleshooting
 
